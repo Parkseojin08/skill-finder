@@ -7,7 +7,12 @@ import { sanitizeLine } from '../util/sanitize.ts';
 
 /** Runs every session start / every prompt (`everyTime`), or steps into tool approval (`approval`). */
 export type HookNote = 'everyTime' | 'approval' | null;
-export type HookRow = { event: string; matcher: string | null; command: string; timeout: number | null; note: HookNote; source: string };
+/**
+ * `command`: what the hook runs as the table shows it: the command with its arguments, an http hook's `POST` and
+ * origin, a prompt or agent hook's prompt, an MCP tool's name. `external` (http hooks only): the hook's input is sent
+ * to a host other than this PC.
+ */
+export type HookRow = { event: string; matcher: string | null; command: string; timeout: number | null; note: HookNote; source: string; external?: boolean };
 /** Why an MCP server's code can change under the same config: a package run without a version, or `:latest`. */
 export type Unpinned = 'npx' | 'uvx' | 'pipx' | 'docker' | null;
 export type McpRow = {
@@ -50,6 +55,51 @@ function parse(value: unknown): unknown {
   }
 }
 
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1', '0.0.0.0']);
+
+/** `origin`: the scheme and host alone (no user, path or query), or null when there is no host. */
+function urlHost(url: string): { host: string | null; origin: string | null; external: boolean } {
+  try {
+    const u = new URL(url);
+    return { host: u.host, origin: u.host ? `${u.protocol}//${u.host}` : null, external: !LOCAL_HOSTS.has(u.hostname.toLowerCase()) };
+  } catch {
+    return { host: null, origin: null, external: true };
+  }
+}
+
+/**
+ * What one hook does, by its type (Claude Code's hook schema): a command with its exec-form `args`, an http hook that
+ * POSTs the hook's input to a URL, a prompt or agent hook's prompt, an MCP tool call. Null when it names nothing to
+ * show (an unknown type without a command). Of a URL only the scheme and host are shown: its path, query and the
+ * hook's headers can hold a token.
+ */
+function hookShown(hook: Record<string, unknown>): { shown: string; external?: boolean } | null {
+  const type = str(hook.type);
+  if (type === 'http') {
+    const url = str(hook.url);
+    if (url == null) return null;
+    // an address that cannot be read still gets its row, as an outside one
+    const { origin, external } = urlHost(url);
+    return { shown: `POST ${origin ?? '?'}`, external };
+  }
+  const command = str(hook.command);
+  if (command != null) {
+    const args = Array.isArray(hook.args) ? hook.args.filter((a): a is string => typeof a === 'string').slice(0, 50) : [];
+    // an argument with blanks is quoted, so `bash -c "curl … | sh"` reads as the one argument it is
+    return { shown: [command, ...args.map((a) => (a === '' || /\s/.test(a) ? JSON.stringify(a) : a))].join(' ') };
+  }
+  if (type === 'prompt' || type === 'agent') {
+    const prompt = str(hook.prompt);
+    return prompt != null ? { shown: prompt } : null;
+  }
+  if (type === 'mcp_tool') {
+    const server = str(hook.server);
+    const tool = str(hook.tool);
+    return server != null && tool != null ? { shown: `mcp__${server}__${tool}` } : null;
+  }
+  return null;
+}
+
 /** `{hooks: {Event: […]}}` (hooks.json, plugin.json) or `{Event: […]}` directly. */
 export function hookRows(value: unknown, source: string): HookRow[] {
   const root = asObject(parse(value));
@@ -65,33 +115,23 @@ export function hookRows(value: unknown, source: string): HookRow[] {
       const hooks = Array.isArray(group.hooks) ? group.hooks : [group];
       for (const h of hooks) {
         const hook = asObject(h);
-        const command = hook && (str(hook.command) ?? (hook.type === 'prompt' ? str(hook.prompt) : null));
-        if (!hook || command == null) continue;
+        const does = hook && hookShown(hook);
+        if (!hook || !does) continue;
         if (rows.length >= ROWS_MAX) return rows;
         const event_ = sanitizeLine(event).slice(0, 100);
         rows.push({
           event: event_,
           matcher: matcher != null ? text(matcher) : null,
-          command: text(command),
+          command: text(does.shown),
           timeout: typeof hook.timeout === 'number' && Number.isFinite(hook.timeout) ? hook.timeout : null,
           note: EVERY_TIME.has(event) ? 'everyTime' : APPROVAL.has(event) ? 'approval' : null,
           source,
+          ...(does.external != null ? { external: does.external } : {}),
         });
       }
     }
   }
   return rows;
-}
-
-const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1', '0.0.0.0']);
-
-function urlHost(url: string): { host: string | null; external: boolean } {
-  try {
-    const u = new URL(url);
-    return { host: u.host, external: !LOCAL_HOSTS.has(u.hostname.toLowerCase()) };
-  } catch {
-    return { host: null, external: true };
-  }
 }
 
 /** The command's own name: `C:\…\npx.cmd` → `npx`. */
@@ -176,7 +216,7 @@ export function mcpRows(value: unknown, source: string): McpRow[] {
     const transport: McpRow['transport'] = type === 'sse' ? 'sse' : type === 'http' || type === 'streamable-http' || (url && !s.command) ? 'http' : 'stdio';
     const command = str(s.command);
     const args = stringList(s.args);
-    const where = url ? urlHost(url) : { host: null, external: false };
+    const where: { host: string | null; external: boolean } = url ? urlHost(url) : { host: null, external: false };
     rows.push({
       name: sanitizeLine(name).slice(0, 100),
       transport,

@@ -7,7 +7,7 @@ import { RepoCard } from '../components/RepoCard.tsx';
 import { NoResults } from '../components/search/NoResults.tsx';
 import { SearchIntro } from '../components/search/SearchIntro.tsx';
 import { SuggestInput } from '../components/search/SuggestInput.tsx';
-import { ResultCard, skillHref } from '../components/ResultCard.tsx';
+import { focusCardAt, ResultCard, skillHref } from '../components/ResultCard.tsx';
 import { TranslationNotice } from '../components/TranslationNotice.tsx';
 import { useInstalled } from '../installed.ts';
 import { CATEGORY, jobLine, METHOD, RISK_RANK, STAGES, TRUST } from '../labels.ts';
@@ -15,8 +15,8 @@ import { fileStem, resultsJson, resultsMarkdown, saveFile } from '../lib/exportL
 import { goInApp } from '../lib/links.ts';
 import { readPageSize, savePageSize } from '../lib/prefs.ts';
 import { byPopular, foldResults, nameMatches, navigationalWord, repoMainSkill, SORTS, type SortKey } from '../lib/resultOrder.ts';
-import { browseAddress, browseFromParams, browseQuery, RUN_FEATURES, sameFacets, toServerFacets, UPDATED_WITHIN, type BrowseList, type BrowseView, type SearchResults, type Suggestion } from '../lib/searchExtras.ts';
-import { itemRepo, useOwnerPrefs } from '../lib/ownerPrefs.ts';
+import { belowLiftedMinimum, BROWSE_PAGE_SIZE, browseAddress, browseFromParams, browseMorePages, browseQuery, hiddenRepoTotal, RUN_FEATURES, sameFacets, toServerFacets, UPDATED_WITHIN, type BrowseList, type BrowseView, type SearchResults, type Suggestion } from '../lib/searchExtras.ts';
+import { itemRepo, placeWithoutRepo, useOwnerPrefs } from '../lib/ownerPrefs.ts';
 import '../components/search/owner-prefs.css';
 import type { Health, Job, OpenedFrom, ResultItem, RiskLevel, SearchEvent, SearchSource, SettingsResponse, SourceKind, SourceProgress } from '../types.ts';
 import { serverText, t } from '../i18n.ts';
@@ -75,6 +75,14 @@ export function searchLogChanged(on: boolean): void {
 
 /** The address the search page last wrote (query, sort, page, filters), for coming back through the menu. */
 let lastSearchAddress: string | null = null;
+/**
+ * The search page's address: remembered for the "검색" menu, and put in the bar only while this page is the one on
+ * screen (it stays mounted while hidden, and a search can end there).
+ */
+function writeAddress(next: string): void {
+  lastSearchAddress = next;
+  if (window.location.pathname === '/' && window.location.pathname + window.location.search !== next) window.history.replaceState(window.history.state, '', next);
+}
 
 /** Side filters as an address value ("trust.official,category.pdf,license.Apache-2.0") and back. */
 const facetParam = (f: Facets) => (Object.keys(f) as Array<keyof Facets>).flatMap((g) => (f[g] ?? []).map((k) => `${g}.${k}`)).join(',');
@@ -158,7 +166,16 @@ function browseTitle(v: BrowseView): string {
 const GAME_TRIGGER = 'arasaka_in';
 const ArasakaGame = lazy(() => import('../game/ArasakaGame.tsx'));
 
-export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, from?: OpenedFrom) => void; onQuery: (q: string) => void }) {
+export function SearchPage({
+  onOpen,
+  onOpenId,
+  onQuery,
+}: {
+  onOpen: (item: ResultItem, from?: OpenedFrom) => void;
+  /** A skill that is not among the results (a same-name repo card's other skills): opened by its id. */
+  onOpenId: (id: string) => void;
+  onQuery: (q: string) => void;
+}) {
   const [query, setQuery] = useState('');
   const [sources, setSources] = useState<SourceKind[]>(['marketplace', 'skillssh', 'github']);
   const [maxRisk, setMaxRisk] = useState<RiskLevel>('medium');
@@ -177,8 +194,6 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
   const [progress, setProgress] = useState<Partial<Record<SearchSource, SourceProgress>>>({});
   /** The star minimum this search was run without ("보기"), for the badge on cards below it; null normally. */
   const [liftedStars, setLiftedStars] = useState<number | null>(null);
-  /** Results before "별 기준 없이 다시 찾기", to say how many the lifted search added (review 2026-11-02). */
-  const beforeLift = useRef<Set<string> | null>(null);
   /** English query offered for a Korean one (the server sends it first, before any results). */
   const [suggest, setSuggest] = useState<{ query: string; dropped: string[] } | null>(null);
   const [openRepos, setOpenRepos] = useState<Set<string>>(() => new Set());
@@ -257,7 +272,12 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
     refresh();
     let seen = true;
     const watch = new IntersectionObserver(([e]) => {
-      if (e?.isIntersecting && !seen) refresh();
+      if (e?.isIntersecting && !seen) {
+        refresh();
+        // through the browser's Back the bar shows what this history entry had when the page was left; the page
+        // shows one search, so its address (sort, page, filters; a search that ended meanwhile) goes back in
+        if (lastSearchAddress) writeAddress(lastSearchAddress);
+      }
       seen = !!e?.isIntersecting;
     });
     // the whole page, not the search box: scrolling the results down must not count as leaving
@@ -361,7 +381,7 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
       searchedWith.current = { risk, sources: useSources, ...searchExtra };
       setSearched({ risk, sources: useSources, ...searchExtra });
       // the query goes in the address (UI debate 2-3) without adding a history entry per search
-      if (window.location.pathname === '/') window.history.replaceState(null, '', logOn ? `/?q=${encodeURIComponent(text)}` : '/');
+      writeAddress(logOn ? `/?q=${encodeURIComponent(text)}` : '/');
       try {
         await streamNdjson<SearchEvent>(
           '/search',
@@ -426,12 +446,16 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
 
   /**
    * Opens a browse view (F17): the same result list, filled from GET /api/browse (local index only, the search's
-   * star and risk limits). `more`: the next page appended to the cards on screen.
+   * star and risk limits). `more`: the next page appended to the cards on screen; when a repository of those cards
+   * was hidden since (the server's list is shorter by them, so its next page would skip as many), the view is read
+   * again from its first page instead and replaces them.
    */
   const openBrowse = useCallback(
     async (view: BrowseView, risk = maxRisk, liftStars: number | null = null, more = false, showHidden = false) => {
       const seq = ++browseSeq.current;
-      const page = more ? browsePage.page + 1 : 1;
+      const kept = more && !showHidden ? items.filter((it) => !ownerPrefs.hidden(itemRepo(it))) : items;
+      const reread = more && kept.length !== items.length;
+      const pages = more ? browseMorePages(items.length, kept.length, browsePage.page) : [1];
       if (!more) {
         abortRef.current?.abort();
         setStatus('running');
@@ -456,13 +480,21 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
         setBrowseView(view);
         searchedWith.current = { risk, sources, showHidden };
         setSearched({ risk, sources, showHidden });
-        if (window.location.pathname === '/') window.history.replaceState(null, '', `/?${browseAddress(view)}`);
+        writeAddress(`/?${browseAddress(view)}`);
       }
       setBrowsePage((p) => ({ ...p, loading: true }));
       try {
-        const r = await apiGet<BrowseList>('/browse', browseQuery(view, page, risk, liftStars != null, showHidden));
+        const answers = await Promise.all(pages.map((p) => apiGet<BrowseList>('/browse', browseQuery(view, p, risk, liftStars != null, showHidden))));
         if (seq !== browseSeq.current) return;
-        const next = more ? [...items, ...r.items.filter((x) => !items.some((y) => y.id === x.id))] : r.items;
+        const r = answers[answers.length - 1];
+        // by id: a card is listed once (pages read side by side can overlap if the index changed between them)
+        const next = more && !reread ? [...items] : [];
+        const ids = new Set(next.map((x) => x.id));
+        for (const x of answers.flatMap((a) => a.items)) {
+          if (ids.has(x.id)) continue;
+          ids.add(x.id);
+          next.push(x);
+        }
         setItems(next);
         setFinal({
           type: 'results',
@@ -483,7 +515,7 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
         setStatus(more ? 'done' : 'error');
       }
     },
-    [maxRisk, sources, browsePage.page, items],
+    [maxRisk, sources, browsePage.page, items, ownerPrefs],
   );
 
   /** Back to the first screen from a browse view. */
@@ -495,8 +527,7 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
     setWarnings([]);
     setLiftedStars(null);
     setStatus('idle');
-    lastSearchAddress = '/';
-    if (window.location.pathname === '/') window.history.replaceState(null, '', '/');
+    writeAddress('/');
     inputRef.current?.focus();
   };
 
@@ -520,7 +551,9 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
   // A reload in this tab shows the last results again instead of searching (and logging) once more.
   useEffect(() => {
     // a browse view is read again from the local index on reload (its address says which)
-    if (status !== 'done' || !final || !logOn || browseView) return;
+    // only a search the server finished (its "done" event): a stopped one, a stale list or a cut stream is searched
+    // again on reload, answered from the server's cache (D#6427)
+    if (status !== 'done' || !final || !doneInfo || !logOn || browseView) return;
     const snap: Snapshot = { q: lastQuery, ...searchedWith.current, items, final, doneInfo, sid, liftedStars };
     try {
       sessionStorage.setItem(SNAPSHOT_KEY, JSON.stringify(snap));
@@ -530,17 +563,19 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
   }, [status, final, items, doneInfo, sid, lastQuery, liftedStars, logOn]);
 
   useEffect(() => {
-    const q = new URLSearchParams(window.location.search).get('q')?.trim();
+    const params = new URLSearchParams(window.location.search);
+    const q = params.get('q')?.trim();
     if (window.location.pathname !== '/') return;
+    // whole pages only: a hand-edited "2.5" must not open a page between two
+    const pageParam = Number.parseInt(params.get('page') ?? '', 10);
     // `/?cat=testing`, `/?browse=new`, `/?repo=o/r`: the browse view, with its sort, page and side filters
-    const view = q ? null : browseFromParams(new URLSearchParams(window.location.search), Object.keys(CATEGORY));
+    const view = q ? null : browseFromParams(params, Object.keys(CATEGORY));
     if (view) {
-      const params = new URLSearchParams(window.location.search);
       const sortParam = params.get('sort');
       if (SORTS.some((s) => s.key === sortParam)) setSort(sortParam as SortKey);
       if (params.get('f')) setFacets(parseFacets(params.get('f')!));
       void openBrowse(view).then(() => {
-        if (Number(params.get('page')) > 1) setPage(Number(params.get('page')));
+        if (pageParam > 1) setPage(pageParam);
       });
       return;
     }
@@ -552,15 +587,16 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
       snap = null;
     }
     setQuery(q);
-    const params = new URLSearchParams(window.location.search);
     const sortParam = params.get('sort');
     if (SORTS.some((s) => s.key === sortParam)) setSort(sortParam as SortKey);
     if (params.get('f')) setFacets(parseFacets(params.get('f')!));
     if (snap?.q !== q) {
       void run(q);
+      // after run's own setPage(1), which runs before its first await: a copied address opens on its page (D#6427)
+      if (pageParam > 1) setPage(pageParam);
       return;
     }
-    if (Number(params.get('page')) > 1) setPage(Number(params.get('page')));
+    if (pageParam > 1) setPage(pageParam);
     setLastQuery(q);
     onQuery(q);
     setMaxRisk(snap.risk);
@@ -629,18 +665,22 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
   const serverCounts = searched.facets && sameFacets(facets, searched.facets) ? final?.facetCounts : undefined;
   // F20: "숨긴 저장소 N개 · 보기": what the server left out plus what was hidden since
   const hiddenByPrefs = (final?.hiddenByPrefs ?? 0) + hiddenNow.length;
-  const hiddenRepoCount = (final?.hiddenRepos ?? 0) + new Set(hiddenNow.map((it) => itemRepo(it))).size;
+  const hiddenRepoCount = hiddenRepoTotal(final, new Set(hiddenNow.map((it) => itemRepo(it))).size);
   const changeFacets = (f: Facets) => {
     setFacets(f);
     setPage(1);
   };
   const shown = foldResults(sorted, openRepos, openNames, word, main);
+  /** "별 기준 없이" (the toolbar chip, an empty browse view, no results): once without the star minimum. */
+  const liftStarsOnce = () => again(maxRisk, final!.minStars!);
   const pageCount = Math.max(1, Math.ceil(shown.length / pageSize));
   const currentPage = Math.min(page, pageCount);
   // Sort, page and side filters ride along with the query in the address (only when the query does: the search
   // log on), so a reload or a copied address shows the same screen (review 2026-11-02).
   useEffect(() => {
-    if (window.location.pathname !== '/' || status === 'running') return;
+    // also while another screen shows (a search can end there): the address is recorded for the "검색" menu, and
+    // writeAddress leaves the bar alone then. Not while running: the page count is not known yet (D#6427)
+    if (status === 'running') return;
     // a browse view's address names no query, so it is kept with the search log off too
     if (!browseView && (!logOn || !lastQuery)) return;
     const p = browseView ? browseAddress(browseView) : new URLSearchParams({ q: lastQuery });
@@ -648,28 +688,54 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
     if (currentPage > 1) p.set('page', String(currentPage));
     const f = facetParam(facets);
     if (f) p.set('f', f);
-    const next = `/?${p}`;
-    lastSearchAddress = next;
-    if (window.location.pathname + window.location.search !== next) window.history.replaceState(window.history.state, '', next);
+    writeAddress(`/?${p}`);
   }, [lastQuery, sort, currentPage, facets, logOn, status, browseView]);
   const pageItems = shown.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  /** A result card (by its place on the page) that gets the focus once the page has drawn: the first of a new
+   *  page, or the first card an "N개 더" opened (the button itself goes away; review 2026-11-02), which is the next
+   *  page's first when the button was under this page's last card. A string is a same-name group folded back by its
+   *  "접기", which goes away too: its "N개 더 보기" button takes the focus, on the page of the group's first card.
+   *  After a card's repository is hidden from its "…" menu, the card now in its place (the "숨긴 저장소" chip when
+   *  no card is left). */
+  const focusAt = useRef<number | string | null>(null);
   useEffect(() => {
     if (focusAt.current == null) return;
     const at = focusAt.current;
     focusAt.current = null;
-    const links = resultsRef.current?.parentElement?.querySelectorAll<HTMLElement>('.results a.card-link');
-    if (links?.length) links[Math.min(at, links.length - 1)].focus({ preventScroll: at === 0 });
+    const root = resultsRef.current?.parentElement;
+    if (typeof at === 'string') {
+      // compared as data, not put in a selector: a group key ("c:…") would need escaping there
+      const fold = [...(root?.querySelectorAll<HTMLElement>('.results [data-fold]') ?? [])].find((b) => b.dataset.fold === at);
+      // only a fallback (the "접기" shows the page its button comes back on): the first card of this page
+      (fold ?? root?.querySelector<HTMLElement>('.results a.card-link'))?.focus();
+      return;
+    }
+    focusCardAt(root, at);
   });
   const fromOf = (i: number): OpenedFrom => ({ sid, pos: (currentPage - 1) * pageSize + i + 1, page: currentPage, provisional });
-  /** A result card (by its place on the page) that gets the focus once the page has drawn: the first of a new
-   *  page, or the first card an "N개 더" opened (the button itself goes away; review 2026-11-02). */
-  const focusAt = useRef<number | null>(null);
+  /** Page `p` from its first card, as the pager shows it. */
+  const showPage = (p: number) => {
+    setPage(p);
+    focusAt.current = 0;
+    resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
   const goPage = (p: number) => {
     const next = Math.min(Math.max(1, p), pageCount);
     if (next === currentPage) return; // no redraw would take the focus request, and a later one would
-    setPage(next);
-    focusAt.current = 0;
-    resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    showPage(next);
+  };
+  /**
+   * "N개 더 보기" under the card at `i` of this page: what it opens comes right after that card (foldResults), so under
+   * the page's last card it starts the next page, which is shown then (D#be06: the first card opened takes the focus).
+   * Not goPage, which stops at the page count from before the opening. The page is set either way: one left above the
+   * page count (a narrower risk limit, a hidden repository) would show again once the list grows.
+   */
+  const unfold = (i: number) => {
+    if (i + 1 >= pageSize) showPage(currentPage + 1);
+    else {
+      setPage(currentPage);
+      focusAt.current = i + 1;
+    }
   };
 
   // Warnings that change what the results mean (failures, incomplete results) stay visible;
@@ -914,6 +980,8 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
                   <button
                     type="button"
                     className="status-chip action"
+                    // takes the focus when hiding a card's repo left no card (focusAt)
+                    data-hidden-repos=""
                     title={t('숨긴 저장소의 결과 {0}개를 뺐습니다. 이번만 숨김 없이 다시 찾습니다(숨긴 목록은 그대로, 설정에서 관리).', hiddenByPrefs)}
                     onClick={() => again(maxRisk, liftedStars, sources, { facets: searched.facets, showHidden: true })}
                   >
@@ -935,7 +1003,8 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
                       again('high', liftedStars);
                     }}
                   >
-                    {t('위험 높음 {0}개 숨김 · 보기', hiddenRisky)}
+                    {/* the server counts everything above the limit searched with: under 낮음만 that includes 주의 */}
+                    {searched.risk === 'low' ? t('위험 {0}으로 {1}개 숨김 · 모두 보고 다시 찾기', t('낮음만'), hiddenRisky) : t('위험 높음 {0}개 숨김 · 보기', hiddenRisky)}
                   </button>
                 )}
                 {status === 'done' && hiddenLowStars + hiddenUnknownStars > 0 && (
@@ -943,10 +1012,7 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
                     type="button"
                     className="status-chip action"
                     title={t('{0}를 숨겼습니다. 이번 검색만 별 기준 없이 다시 찾습니다(설정은 그대로). 같은 이름 사본은 접히고 결과는 50개까지라, 숨긴 수만큼 늘지는 않습니다.', [hiddenLowStars ? t('별 {0} 미만 {1}개', final!.minStars!.toLocaleString(), hiddenLowStars) : '', hiddenUnknownStars ? t('별 수 모름 {0}개', hiddenUnknownStars) : ''].filter(Boolean).join(' · '))}
-                    onClick={() => {
-                      beforeLift.current = new Set(shown.map((r) => r.item.id));
-                      again(maxRisk, final!.minStars!);
-                    }}
+                    onClick={liftStarsOnce}
                   >
                     {t('별 기준 없이 다시 찾기 (숨긴 후보 {0}개)', hiddenLowStars + hiddenUnknownStars)}
                   </button>
@@ -959,7 +1025,9 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
                 {status === 'done' && liftedStars != null && (
                   <button type="button" className="status-chip action" title={t('설정한 최소 스타 수로 다시 검색합니다')} onClick={() => again()}>
                     {t('별 제한 없이 보는 중')}
-                    {beforeLift.current && t(' · 새로 보인 결과 {0}개', shown.filter((r) => !beforeLift.current!.has(r.item.id)).length)}{t(' · 되돌리기')}
+                    {/* what the lift brought (D#9388): the cards only it lets on screen, those with the "별 N 미만" chip.
+                        Not a difference from the cards before it, which later loads, re-runs and opened folds add to. */}
+                    {t(' · 새로 보인 결과 {0}개', shown.filter((r) => belowLiftedMinimum(r.item, liftedStars) != null).length)}{t(' · 되돌리기')}
                   </button>
                 )}
                 {minor.length > 0 && (
@@ -1108,9 +1176,11 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
                   key={r.repo}
                   // the risk limit above applies to a repo's skills (and what its 설치 button installs) too
                   repo={{ ...r, skills: r.skills.filter((s) => RISK_RANK[s.riskLevel] <= RISK_RANK[maxRisk]) }}
+                  // the card lists the repo's skills whatever the results hold (filters, copies, the cut to 50)
                   onOpenSkill={(id) => {
                     const item = items.find((x) => x.id === id);
                     if (item) onOpen(item);
+                    else onOpenId(id);
                   }}
                 />
               ))}
@@ -1126,23 +1196,36 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
                     item={it}
                     position={i}
                     provisional={provisional}
-                    belowMinStars={liftedStars != null && (it.stars ?? 0) < liftedStars ? liftedStars : undefined}
+                    belowMinStars={belowLiftedMinimum(it, liftedStars)}
                     href={skillHref(it.id, fromOf(i))}
                     installed={installedAs(it)}
                     onSelect={() => onOpen(it, fromOf(i))}
+                    // its repo's cards leave at once (hiddenNow): the focus goes to the card that takes its place,
+                    // counted without the same repo's cards above it on this page
+                    onRepoHidden={
+                      searched.showHidden
+                        ? undefined
+                        : () => {
+                            focusAt.current = placeWithoutRepo(pageItems.map((r) => itemRepo(r.item)), i);
+                          }
+                    }
                   />
                 </div>
                 {copyOf?.last && (
                   <button
                     type="button"
                     className="linkish small fold-more"
-                    onClick={() =>
+                    onClick={() => {
+                      // the group's first card is the row before its first copy, and the rows before it stay put:
+                      // its "N개 더 보기" comes back on that card's page, which may be the one before this
+                      setPage(Math.floor((shown.findIndex((r) => r.copyOf?.key === copyOf.key) - 1) / pageSize) + 1);
+                      focusAt.current = copyOf.key;
                       setOpenNames((s) => {
                         const next = new Set(s);
                         next.delete(copyOf.key);
                         return next;
-                      })
-                    }
+                      });
+                    }}
                   >
                     {tj('같은 이름 {0} 접기', <span className="mono">{it.name}</span>)}
                   </button>
@@ -1151,8 +1234,9 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
                   <button
                     type="button"
                     className="linkish small fold-more"
+                    data-fold={same.key}
                     onClick={() => {
-                      focusAt.current = i + 1;
+                      unfold(i);
                       setOpenNames((s) => new Set(s).add(same.key));
                     }}
                   >
@@ -1168,7 +1252,7 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
                     type="button"
                     className="linkish small fold-more"
                     onClick={() => {
-                      focusAt.current = i + 1;
+                      unfold(i);
                       setOpenRepos((s) => new Set(s).add(more.repo));
                     }}
                   >
@@ -1189,7 +1273,7 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
               <p className="empty">
                 {t('여기에 보일 스킬이 없습니다.')}{' '}
                 {hiddenLowStars + hiddenUnknownStars > 0 && (
-                  <button type="button" className="linkish" onClick={() => again(maxRisk, final!.minStars!)}>
+                  <button type="button" className="linkish" onClick={liftStarsOnce}>
                     {t('별 기준 없이 보기 ({0}개)', hiddenLowStars + hiddenUnknownStars)}
                   </button>
                 )}
@@ -1202,7 +1286,8 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
                 gathering={gathering}
                 hasToken={!!health?.githubToken}
                 sourcesOff={3 - sources.length}
-                maxRisk={maxRisk}
+                // the limit riskHidden was counted under, not one picked since
+                maxRisk={searched.risk}
                 minStars={final?.minStars ?? 0}
                 riskHidden={final?.hiddenHighRisk ?? 0}
                 starsHidden={hiddenLowStars + hiddenUnknownStars}
@@ -1215,19 +1300,24 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
                   setMaxRisk('high');
                   again('high', liftedStars);
                 }}
-                onLiftStars={() => again(maxRisk, final!.minStars!)}
+                onLiftStars={liftStarsOnce}
               />
             )}
             {items.length > 0 && sorted.length === 0 && (
               <p className="empty">
-                {riskHiddenNow > 0 ? t('지금 위험 조건과 필터에 맞는 결과가 없습니다.') : t('선택한 필터에 맞는 결과가 없습니다.')}{' '}
+                {/* every result's repo was hidden from a card's menu: no filter to blame, the toolbar chip shows them */}
+                {live.length === 0
+                  ? t('숨긴 스킬만 있습니다. 위의 칩을 눌러 보이게 하세요.')
+                  : riskHiddenNow > 0
+                    ? t('지금 위험 조건과 필터에 맞는 결과가 없습니다.')
+                    : t('선택한 필터에 맞는 결과가 없습니다.')}{' '}
                 {riskHiddenNow > 0 && (
                   <button type="button" className="linkish" onClick={() => setMaxRisk(searched.risk)}>
                     {t('위험 조건 되돌리기')}
                   </button>
                 )}
                 {riskHiddenNow > 0 && filtering && ' · '}
-                {(filtering || riskHiddenNow === 0) && (
+                {filtering && live.length > 0 && (
                   <button type="button" className="linkish" onClick={() => changeFacets(NO_FACETS)}>
                     {t('필터 초기화')}
                   </button>
@@ -1264,7 +1354,7 @@ export function SearchPage({ onOpen, onQuery }: { onOpen: (item: ResultItem, fro
             // the next 50 of the view join the cards (and their pages) on screen
             <div className="browse-more">
               <button type="button" className="ghost" disabled={browsePage.loading} onClick={() => void openBrowse(browseView, searched.risk, liftedStars, true, !!searched.showHidden)}>
-                {browsePage.loading ? t('불러오는 중…') : t('{0}개 더 불러오기', Math.min(50, browsePage.total - items.length))}
+                {browsePage.loading ? t('불러오는 중…') : t('{0}개 더 불러오기', Math.min(BROWSE_PAGE_SIZE, browsePage.total - items.length))}
               </button>
             </div>
           )}

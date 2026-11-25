@@ -35,16 +35,16 @@ const TWINS_MAX = 5;
 /** Name key as search folds same-name results ("PDF_Tools" = "pdf-tools"). */
 export const nameKey = (name: string) => name.normalize('NFC').toLowerCase().replace(/[\s_]+/g, '-');
 
+/** Same-name candidates by the expression index skills_name_key (schema.ts): change its expression together with the index's. */
+export const OFFICIAL_TWINS_SQL = `SELECT s.id, s.name, s.repo, s.dir_path, s.skill_md_sha256, p.marketplace AS marketplace FROM skills s
+       LEFT JOIN plugins p ON p.id = s.plugin_id
+      WHERE lower(replace(replace(s.name, '_', '-'), ' ', '-')) = ? AND s.id != ? AND s.origin != 'wellknown' LIMIT 200`;
+
 /** Official and partner skills named like this one whose SKILL.md differs. */
 export function officialTwins(store: Store, skill: SkillRow): SourceTwin[] {
   const key = nameKey(skill.name);
-  // one pass over the names (no index on name alone: ~20 ms for 20,000 rows); the exact rule is applied below
-  const rows = stmt(
-    store,
-    `SELECT s.id, s.name, s.repo, s.dir_path, s.skill_md_sha256, p.marketplace AS marketplace FROM skills s
-       LEFT JOIN plugins p ON p.id = s.plugin_id
-      WHERE lower(replace(replace(s.name, '_', '-'), ' ', '-')) = ? AND s.id != ? AND s.origin != 'wellknown' LIMIT 200`,
-  ).all(key, skill.id) as Array<Pick<SkillRow, 'id' | 'name' | 'repo' | 'dir_path' | 'skill_md_sha256'> & { marketplace: string | null }>;
+  // by the skills_name_key index; the exact rule is applied below
+  const rows = stmt(store, OFFICIAL_TWINS_SQL).all(key, skill.id) as Array<Pick<SkillRow, 'id' | 'name' | 'repo' | 'dir_path' | 'skill_md_sha256'> & { marketplace: string | null }>;
   return rows
     .map((r) => ({ r, trust: trustTier(r, r.marketplace ? ({ marketplace: r.marketplace } as Pick<PluginRow, 'marketplace'>) : null) }))
     .filter(({ r, trust }) => (trust === 'official' || trust === 'partner') && nameKey(r.name) === key && !!r.skill_md_sha256 && r.skill_md_sha256 !== skill.skill_md_sha256)

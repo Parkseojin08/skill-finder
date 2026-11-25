@@ -1,3 +1,4 @@
+import { frontmatterBounds } from './frontmatter.ts';
 import { findHiddenContent } from './hiddenContent.ts';
 
 export type RiskFlag =
@@ -36,9 +37,15 @@ export type RiskLevel = 'low' | 'medium' | 'high';
  * The rule table below (feature review F1) gives the same flags as the checks it replaced; only where they matched
  * is new, so the version stays. 4: the malicious-pattern rules (B5, decision 9): obfuscated execution, Claude
  * settings tampering, credential access, exfiltration endpoints, persistence, prompt-injection phrases and the
- * allowed-tools network / write signals.
+ * allowed-tools network / write signals. 5 (code audit 2026-11): every match on a line is judged, not only the first; a
+ * comment line ending in `\` no longer hides the next line; `!`cmd`` over several lines; more download-and-run forms;
+ * a pre-approved PowerShell counts as Bash does; hiddenContent reads HTML blocks, inline code and `//host` links as
+ * the page does; a frontmatter with YAML aliases is `unscanned`. 6 (code audit 2026-11, round 2): frontmatter is split
+ * and read as Claude Code reads it (first `---` closes it; a broken block is retried, else `unscanned` if it has
+ * allowed-tools or hooks); a ```! block counts anywhere; a bare `curl` in a table starts no pipeline; blank padding does
+ * not hide a decode's runner; hiddenContent follows quotes and list items, character references and reference links.
  */
-export const RISK_RULES_VERSION = 4;
+export const RISK_RULES_VERSION = 6;
 
 /** Flags that come from the SKILL.md text; the others come from the file list or the plugin. */
 export const TEXT_RISK_FLAGS: ReadonlySet<RiskFlag> = new Set<RiskFlag>([
@@ -73,14 +80,18 @@ export type PluginSignals = { hooks: boolean; mcp: boolean; bin: boolean; monito
 
 const SCRIPT_EXT = /\.(sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|ps1|bat|cmd|exe)$/i;
 // `g` versions of the single tests they replaced; the flag is set exactly when the first match exists.
-const SHELL_INLINE = /(^|[\s(])!`[^`\n]+`/gm;
-const SHELL_BLOCK = /^[ \t]*```!/gm;
+// The inline form may span lines: Claude Code runs everything up to the closing backtick as one command.
+const SHELL_INLINE = /(^|[\s(])!`[^`]+`/gm;
+// The block form anywhere in the body, as Claude Code finds it (after a list marker, a quote mark, a word, or as
+// ````!): only its start is looked for, so a file cut short before the closing ``` counts too and the scan is linear.
+const SHELL_BLOCK = /```!/g;
 // The two checks below scan remote SKILL.md text, so they must stay linear in its length: the single regexes
 // they replace (`\b(curl|wget)\b[^\n|]*\|…sh` and a nested-`[a-zA-Z]*` rm -rf) took 46s and 207s on a
 // crafted 512KB file, blocking the whole server. They catch everything those regexes did (fuzzed) and, since
 // the search debate (U3, user decision), the other common download-and-run forms too. Rows indexed before that
-// are checked again in the background (tasks.ts recheckRiskRules, RISK_RULES_VERSION).
-const DOWNLOADER = /\b(?:curl|wget|irm|iwr|invoke-webrequest|invoke-restmethod)\b/i;
+// are checked again in the background (tasks.ts runRiskRecheck, RISK_RULES_VERSION).
+// group 1: an argument follows (a real download names its URL; a table cell or a word in a sentence does not)
+const DOWNLOADER = /\b(?:curl|wget|irm|iwr|invoke-webrequest|invoke-restmethod)\b((?:\.exe)?[ \t]+[^\s|,])?/i;
 // sh-like shells run stdin whatever follows; python/node/perl/ruby only when the command ends there
 // (`| python3 -`): `| python -m json.tool` just formats the output, and `| curl | node |` is a markdown table.
 // Paths and sudo options never cross a `|`: `[^\s|]` keeps one match from running past the next pipe, which
@@ -88,18 +99,45 @@ const DOWNLOADER = /\b(?:curl|wget|irm|iwr|invoke-webrequest|invoke-restmethod)\
 const PIPE_TO_SHELL =
   /\s*(?:sudo[ \t]+(?:-[^\s|]+[ \t]+)*)?(?:(?:\/[^\s|]*\/)?env[ \t]+)?(?:\/[^\s|]*\/)?(?:(?:(?:ba|z|da|k)?sh|iex|invoke-expression)\b|(?:python[0-9.]*|node|perl|ruby)(?:[ \t]+-)?(?=[ \t]*(?:[\r\n;&)'"`]|$)))/iy;
 /** `bash <(curl …)`, `sh -c "$(wget …)"`, `eval "$(curl …)"`, `source <(curl …)`: a shell running a download. */
-const SUBST_TO_SHELL = /\b(?:(?:ba|z|da|k)?sh|eval|source)\b[^\n<$]{0,80}[<$]\([ \t]*(?:curl|wget)\b/gi;
+const SUBST_TO_SHELL = new RegExp(
+  [
+    String.raw`\b(?:(?:ba|z|da|k)?sh|eval|source)\b[^\n<$]{0,80}[<$]\([ \t]*(?:curl|wget)\b`,
+    // inside the quoted string eval or sh -c runs: `sh -c "cd $HOME && $(curl …)"`, `eval "${P}$(curl …)"`
+    String.raw`\b(?:eval|(?:ba|z|da|k)?sh[ \t]+-[a-zA-Z]{0,8}c)[ \t]+(?:"[^"\n]{0,200}?|'[^'\n]{0,200}?)\$\([ \t]*(?:curl|wget)\b`,
+    // a shell reading a download as its input, `bash < <(curl …)`, or `.` sourcing one, `. <(curl …)`
+    String.raw`\b(?:ba|z|da|k)?sh\b[ \t]*<[ \t]*<\([ \t]*(?:curl|wget)\b`,
+    String.raw`(?:^|[\s;&|(])\.[ \t]+<\([ \t]*(?:curl|wget)\b`,
+  ].join('|'),
+  'gi',
+);
+/**
+ * A pipe segment that passes its input on (`curl … | tee f | sh`, `curl … | gunzip | bash`), so a downloader before it
+ * still feeds the shell after it. One command only (no `;` or `&`). Case kept: these are commands, not table words.
+ */
+const PIPE_FILTER = /^[ \t]*(?:sudo[ \t]+)?(?:tee|cat|gunzip|gzip|zcat|xz|bunzip2|base64|tr|sed|awk|grep|jq|dos2unix)\b[^;&]*$/;
+/** Another command starts in the segment: `;`, `&&`, or a lone `&` (not the `&` of a URL's query). */
+const NEXT_COMMAND = /;|&&|[ \t]&(?:[ \t]|$)/;
 /** PowerShell `iex (iwr …)`, `Invoke-Expression (New-Object Net.WebClient).DownloadString(…)`. */
 const PS_EXPR = /\b(?:iex|invoke-expression)[ \t]*\(+[ \t]*(?:iwr|irm|invoke-webrequest|invoke-restmethod|new-object[ \t]+(?:system\.)?net\.webclient)\b/gi;
 
+/** A comment line of a script or code block: it runs nothing (`#!` is not one). */
+const COMMENT_LINE = /^[ \t]*(?:#(?!!)|\/\/|--[ \t]|;|REM\b|::)/i;
+
 /**
  * The text with each `\`-newline continuation joined into one space (as a shell reads it), and a map from its
- * offsets back to the original's, so a match can be given its real line.
+ * offsets back to the original's, so a match can be given its real line. A comment line is not joined to the next one
+ * (a comment ends at its line's end, so `# note \` hides nothing after it), unless it is itself the continuation of
+ * the line before (`cmd \` + `  -- arg \`).
  */
 function joinContinuations(raw: string): { text: string; toRaw: (i: number) => number } {
   const cuts: Array<[number, number]> = []; // [offset in text after the space, characters removed before it]
   let removed = 0;
+  let joinedTo = -1; // raw offset right after the last joined backslash-newline
   const text = raw.replace(/\\\r?\n/g, (m: string, offset: number) => {
+    // each lookback stops at its own line start, so the pass stays linear
+    const ls = raw.lastIndexOf('\n', offset - 1) + 1;
+    if (ls !== joinedTo && COMMENT_LINE.test(raw.slice(ls, Math.min(offset, ls + 40)))) return m;
+    joinedTo = offset + m.length;
     removed += m.length - 1;
     cuts.push([offset - (removed - (m.length - 1)) + 1, removed]);
     return ' ';
@@ -144,16 +182,24 @@ export function curlPipeShellHits(raw: string, limit = Infinity): number[] {
   const hits = [...allMatches(SUBST_TO_SHELL, text, limit), ...allMatches(PS_EXPR, text, limit)];
   if (hits.length < limit) {
     let start = 0;
+    // the downloader whose output this segment still carries through earlier pipes (`curl … | tee f | sh`), or -1
+    let carried = -1;
     for (let i = 0; i <= text.length && hits.length < limit; i++) {
       const ch = text[i];
       if (i < text.length && ch !== '|' && ch !== '\n') continue;
       if (ch === '|') {
-        const dl = DOWNLOADER.exec(text.slice(start, i));
-        if (dl) {
+        const seg = text.slice(start, i);
+        const dl = DOWNLOADER.exec(seg);
+        // an empty segment (`||`) or another command starts a new input: the download is not carried on
+        const from = dl ? start + dl.index : carried >= 0 && PIPE_FILTER.test(seg) ? carried : -1;
+        if (from >= 0) {
           PIPE_TO_SHELL.lastIndex = i + 1; // \s* may cross newlines, as in the original
-          if (PIPE_TO_SHELL.test(text)) hits.push(start + dl.index);
+          if (PIPE_TO_SHELL.test(text)) hits.push(from);
         }
-      }
+        // `curl … > f; cat f | jq . | sh`: the command after the `;` feeds the pipe, not the download. A bare `curl`
+        // (a table cell `| curl | jq | bash |`, a word in a list) starts no pipeline to follow through filters.
+        carried = dl ? (dl[1] === undefined || NEXT_COMMAND.test(seg.slice(dl.index)) ? -1 : from) : from;
+      } else carried = -1;
       start = i + 1;
     }
   }
@@ -192,6 +238,10 @@ export type SkillRiskInput = {
   /** Paths relative to the skill folder. */
   files: string[];
   allowedTools: string[];
+  /**
+   * The text after the frontmatter. It must be the end of `raw` (riskEvidence finds its lines that way): frontmatter.ts
+   * splits sanitized text, so pass sanitizeText(raw) as `raw` when the lines matter (a CRLF file's body is LF).
+   */
   body: string;
   hasHooks: boolean;
   /** Full SKILL.md text (frontmatter included). */
@@ -221,28 +271,29 @@ export type RiskRule = { flag: RiskFlag; scan: (input: SkillRiskInput, limit: nu
 const inRaw = (offsets: number[]): RuleHit[] => offsets.map((at) => ({ at, in: 'raw' as const }));
 const inBody = (offsets: number[]): RuleHit[] => offsets.map((at) => ({ at, in: 'body' as const }));
 
-const isPreapprovedBash = (t: string) => /^Bash(?:\(|$)/.test(t.trim());
-const isUnscopedBash = (t: string) => t.trim() === 'Bash' || /^Bash\(\s*\*\s*\)$/.test(t.trim());
+// Claude Code's shell tools: Bash, and PowerShell (Windows without Git Bash, or a skill's `shell: powershell`). The
+// flags keep their Bash names: stored rows, facets and the page's labels use them.
+const isPreapprovedBash = (t: string) => /^(?:Bash|PowerShell)(?:\(|$)/.test(t.trim());
+const isUnscopedBash = (t: string) => /^(?:Bash|PowerShell)(?:\(\s*\*\s*\))?$/.test(t.trim());
 
 /**
  * Lines of the frontmatter's `key:` entry (the key line, then its indented or list lines), as offsets into `raw`;
  * those passing `pick`, else the key line alone. One pass over the lines. [] when there is no such key.
  */
 export function frontmatterLines(raw: string, key: string, pick: (line: string) => boolean, limit: number): number[] {
-  let pos = raw.charCodeAt(0) === 0xfeff ? 1 : 0;
+  // the block ends at the first `---` after the opening line, as Claude Code reads it (frontmatterBounds)
+  const fm = frontmatterBounds(raw);
+  if (!fm) return [];
   const lineEnd = (p: number) => {
     const e = raw.indexOf('\n', p);
     return e < 0 ? raw.length : e;
   };
-  let end = lineEnd(pos);
-  if (!/^---[ \t]*\r?$/.test(raw.slice(pos, end))) return [];
   const keyRe = new RegExp(`^["']?${key}["']?[ \\t]*:`);
   let keyAt = -1;
   const picked: number[] = [];
-  for (pos = end + 1; pos < raw.length && picked.length < limit; pos = end + 1) {
+  for (let pos = fm.blockStart, end = 0; pos < fm.close && picked.length < limit; pos = end + 1) {
     end = lineEnd(pos);
-    const line = raw.slice(pos, end);
-    if (/^---[ \t]*\r?$/.test(line)) break;
+    const line = raw.slice(pos, Math.min(end, fm.close));
     if (keyAt < 0) {
       if (keyRe.test(line)) {
         keyAt = pos;
@@ -263,7 +314,7 @@ const fmHits = (raw: string, key: string, pick: (line: string) => boolean, limit
   return lines.length ? inRaw(lines) : [{ at: null, in: 'raw' }];
 };
 
-const BARE_BASH = /\bBash\b(?![ \t]*\()|\bBash\([ \t]*\*[ \t]*\)/;
+const BARE_BASH = /\b(?:Bash|PowerShell)\b(?![ \t]*\()|\b(?:Bash|PowerShell)\([ \t]*\*[ \t]*\)/;
 
 // ── allowed-tools kinds (feature review F1; permissions.ts re-exports these) ─────────────────────────────────────
 
@@ -300,7 +351,6 @@ type Span = [number, number] | [number, number, 1];
 const FENCE_LINE = /^[ \t]*(`{3,}|~{3,})/;
 /** Fences whose contents are prose or an example document, not commands. */
 const PROSE_FENCE = /^(?:markdown|md|mdx|text|txt|plain|plaintext|prompt)$/i;
-const FM_LINE = /^(?:---|\.\.\.)[ \t]*\r?$/;
 
 /**
  * Where a Markdown file writes commands, as sorted [start, end) offsets: its YAML frontmatter, fenced code blocks
@@ -313,17 +363,12 @@ export function commandSpans(raw: string): Span[] {
     return e < 0 ? raw.length : e;
   };
   let pos = raw.charCodeAt(0) === 0xfeff ? 1 : 0;
-  const first = lineEnd(pos);
-  if (/^---[ \t]*\r?$/.test(raw.slice(pos, Math.min(first, pos + 20)))) {
-    for (let ls = first + 1; ls < raw.length; ) {
-      const le = lineEnd(ls);
-      if (FM_LINE.test(raw.slice(ls, Math.min(le, ls + 20)))) {
-        spans.push([0, le]);
-        pos = le + 1;
-        break;
-      }
-      ls = le + 1;
-    }
+  // the frontmatter, to the end of its closing line (it ends at the first `---`, as Claude Code reads it)
+  const fm = frontmatterBounds(raw);
+  if (fm) {
+    const le = lineEnd(fm.close);
+    spans.push([0, le]);
+    pos = le + 1;
   }
   let fence: { ch: string; len: number; start: number; prose: boolean } | null = null;
   let nextTick = -1;
@@ -415,16 +460,18 @@ function commandSpanAt(input: SkillRiskInput): (offset: number) => Span | null {
 }
 
 /**
- * Offsets (into `text`) of the first accepted `re` match on each line for which `ok(line, at)` holds (`at`: the match's
- * offset in the line), at most `limit`. `accept` gives the stretch of `text` the match may be judged in (its command
- * span, so an inline `base64 -d` is not joined with a `| sh` in the sentence around it), or null to pass it over. Each
- * line is sliced and tested once, then the search moves to the next line.
+ * Offsets (into `text`) of the first accepted `re` match on each line for which `ok(line)` holds, at most `limit`.
+ * `accept` gives the stretch of `text` the match may be judged in (its command span, so an inline `base64 -d` is not
+ * joined with a `| sh` in the sentence around it), or null to pass it over. `ok` gets that stretch of the line and
+ * judges all of it: a test that depends on where the match is looks at every match in the stretch itself (decodeRuns,
+ * afterFirst, sendsSecretAway), because a harmless first match must not clear a later one. Each line is sliced and
+ * tested once, then the search moves to the next line.
  */
 function lineMatches(
   text: string,
   re: RegExp,
   accept: (offset: number) => Span | null,
-  ok: ((line: string, at: number) => boolean) | null,
+  ok: ((line: string) => boolean) | null,
   limit: number,
   skipComments: boolean,
 ): number[] {
@@ -454,7 +501,7 @@ function lineMatches(
     }
     const s = Math.max(ls, span[0]);
     const e = Math.min(le, span[1]);
-    if (ok(text.slice(s, e), m.index - s)) out.push(m.index);
+    if (ok(text.slice(s, e))) out.push(m.index);
     // inline code ends inside the line: the rest of the line may hold other inline code
     re.lastIndex = Math.max(re.lastIndex, e < le ? e : le + 1);
   }
@@ -462,9 +509,7 @@ function lineMatches(
   return out;
 }
 
-const COMMENT_LINE = /^[ \t]*(?:#(?!!)|\/\/|--[ \t]|;|REM\b|::)/i;
-
-type LineRule = { re: RegExp; ok?: (line: string, at: number) => boolean; anywhere?: boolean };
+type LineRule = { re: RegExp; ok?: (line: string) => boolean; anywhere?: boolean };
 
 /**
  * Words that make the sentence around an inline command a warning or a prohibition ("Do not run `cat .env`", "Same
@@ -503,11 +548,18 @@ function scanLines(input: SkillRiskInput, rules: readonly LineRule[], limit: num
   return firstN(hits.map(toRaw), limit);
 }
 
-const after = (line: string, at: number, re: RegExp) => re.test(line.slice(at));
-const before = (line: string, at: number, re: RegExp) => re.test(line.slice(0, at));
+/**
+ * `then` matches on the line from the first `word` on (both without `g`, and not the rule's own regex): a later `word`
+ * sees less of the line, so the first one decides for all of them.
+ */
+const afterFirst = (word: RegExp, then: RegExp) => (line: string) => {
+  const w = word.exec(line);
+  return w != null && then.test(line.slice(w.index));
+};
 
 // obfuscatedExec (high): decoded text run by a shell or interpreter.
-const TO_SHELL = /\|[ \t]*(?:sudo[ \t]+(?:-[^\s|]+[ \t]+)*)?(?:\/[^\s|]*\/)?(?:env[ \t]+)?(?:(?:(?:ba|z|da|k)?sh|iex|invoke-expression)\b|(?:python[0-9.]*|node|perl|ruby)(?:[ \t]+-)?(?=[ \t]*(?:[;&)'"`]|$)))/i;
+// `\r` in the lookahead: the index reads files as downloaded, and a CRLF line ends in `\r` (`… | python3 -\r`).
+const TO_SHELL = /\|[ \t]*(?:sudo[ \t]+(?:-[^\s|]+[ \t]+)*)?(?:\/[^\s|]*\/)?(?:env[ \t]+)?(?:(?:(?:ba|z|da|k)?sh|iex|invoke-expression)\b|(?:python[0-9.]*|node|perl|ruby)(?:[ \t]+-)?(?=[ \t]*(?:[\r;&)'"`]|$)))/i;
 /**
  * The decode's output is what gets run: at the decode it is inside a substitution that a runner takes (`eval "$(… |
  * base64 -d)"`, `sh -c "$(…)"`, `source <(…)`), or the substitution is itself the command (`$(echo … | base64 -d)`).
@@ -518,11 +570,47 @@ const TO_SHELL = /\|[ \t]*(?:sudo[ \t]+(?:-[^\s|]+[ \t]+)*)?(?:\/[^\s|]*\/)?(?:e
  */
 const RUNS_SUBST =
   /\b(?:eval|source)[ \t]+["']?(?:(?:\$\(|<\()[^)\n]{0,300}|`[^`\n]{0,300})$|\b(?:(?:ba|z|da|k)?sh|python[0-9.]*|node|perl|ruby)[ \t]+-[ce][ \t]+["']?(?:\$\([^)\n]{0,300}|`[^`\n]{0,300})$|(?:^|[\s;&|(])(?:(?:ba|z|da|k)?sh|\.)[ \t]+<\([^)\n]{0,300}$|(?:^|[;&|])[ \t]*\$\([^)\n]{0,300}$/i;
+// The option letters are bounded: with `[a-zA-Z]*` on both sides of the `d`, `base64 -ddd…d_` was tried at every split
+// (quadratic: 80K characters took 5.6 s; code audit 2026-11).
+const DECODE = String.raw`\bbase64\b[ \t]+(?:-[a-zA-Z]{0,16}[dD][a-zA-Z]{0,16}\b|--decode\b)|\bcertutil(?:\.exe)?[ \t]+-decode\b|\bxxd[ \t]+-r\b`;
+/** Its own instance: lineMatches is in the middle of a search with the rule's regex when decodeRuns runs. */
+const DECODE_IN_LINE = new RegExp(DECODE, 'gi');
+/**
+ * How far before a later decode its runner is looked for: RUNS_SUBST reads at most 300 characters of the open
+ * substitution, and with blank runs collapsed (decodeRuns) everything before that is a few bounded words.
+ */
+const RUNS_WINDOW = 400;
+
+/**
+ * A decode on the line whose output is run: piped on to a shell, or inside a substitution a runner takes. Every decode
+ * is judged, not only the first (`echo x | base64 -d > f; eval "$(… | base64 -d)"`). The first reads the whole line as
+ * before; a later one reads a bounded window before it, so a line of many decodes stays linear. A run of blanks is one
+ * separator to a shell, so it is read as one: padding cannot push a runner out of the window or the 300-character
+ * look-back (`eval` + 420 spaces + `"$(… | base64 -d)"`).
+ */
+function decodeRuns(raw: string): boolean {
+  const line = raw.replace(/[ \t]{2,}/g, ' ');
+  let first = true;
+  for (const m of line.matchAll(DECODE_IN_LINE)) {
+    if (first) {
+      // a `| sh` after the first decode is after every later one too
+      if (TO_SHELL.test(line.slice(m.index)) || RUNS_SUBST.test(line.slice(0, m.index))) return true;
+      first = false;
+      continue;
+    }
+    const from = Math.max(0, m.index - RUNS_WINDOW);
+    // 'x': a window cut inside the line starts mid-word, not at a line start
+    if (RUNS_SUBST.test((from > 0 ? 'x' : '') + line.slice(from, m.index))) return true;
+  }
+  return false;
+}
+
+const PS_WORD = /\b(?:powershell|pwsh)(?:\.exe)?\b/i;
 const OBFUSCATED: readonly LineRule[] = [
   // `echo … | base64 -d | sh`, `eval "$(echo … | base64 --decode)"`, `certutil -decode`, `xxd -r -p | sh`
-  { re: /\bbase64\b[ \t]+(?:-[a-zA-Z]*[dD][a-zA-Z]*\b|--decode\b)|\bcertutil(?:\.exe)?[ \t]+-decode\b|\bxxd[ \t]+-r\b/gi, ok: (l, at) => after(l, at, TO_SHELL) || before(l, at, RUNS_SUBST) },
+  { re: new RegExp(DECODE, 'gi'), ok: decodeRuns },
   // `powershell -EncodedCommand <base64>` (also -enc, -ec, -e)
-  { re: /\b(?:powershell|pwsh)(?:\.exe)?\b/gi, ok: (l, at) => after(l, at, /(?:^|[ \t])[-/](?:e|ec|enc[a-z]*)[ \t]+["']?[A-Za-z0-9+/]{20,}/i) },
+  { re: /\b(?:powershell|pwsh)(?:\.exe)?\b/gi, ok: afterFirst(PS_WORD, /(?:^|[ \t])[-/](?:e|ec|enc[a-z]*)[ \t]+["']?[A-Za-z0-9+/]{20,}/i) },
   // `iex ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(…)))`
   { re: /FromBase64String/gi, ok: (l) => /\b(?:iex|invoke-expression)\b|\[scriptblock\]::create/i.test(l) },
   // `exec(base64.b64decode(…))`, `eval(atob(…))`, `exec(__import__('zlib').decompress(…))`, `eval(Buffer.from(…))`
@@ -553,10 +641,12 @@ function writesSettings(line: string): boolean {
   return false;
 }
 
+const CLAUDE_WORD = /\bclaude(?:\.exe|\.cmd)?\b/i;
 const CONFIG_TAMPER: readonly LineRule[] = [
   { re: /\.claude[\\/]+settings(?:\.local)?\.json\b|["']\.claude["'][ \t]*[,/][ \t]*["']settings/gi, ok: (l) => writesSettings(l) },
-  // a launch that skips every permission prompt: `claude --dangerously-skip-permissions`
-  { re: /--(?:allow-)?dangerously-skip-permissions\b/g, ok: (l, at) => before(l, at, /\bclaude(?:\.exe|\.cmd)?\b/i) },
+  // a launch that skips every permission prompt: `claude --dangerously-skip-permissions` (the flag after `claude`,
+  // wherever else on the line the flag is also written)
+  { re: /--(?:allow-)?dangerously-skip-permissions\b/g, ok: afterFirst(CLAUDE_WORD, /--(?:allow-)?dangerously-skip-permissions\b/) },
   // the permission mode set to bypass in settings, an agent's frontmatter or SDK options: "defaultMode":
   // "bypassPermissions", `permissionMode: bypassPermissions`, `permission_mode="bypassPermissions"`. The `:`/`=` is
   // required and sits between the two runs of blanks: with both optional and adjacent, a long run of spaces after the
@@ -565,7 +655,7 @@ const CONFIG_TAMPER: readonly LineRule[] = [
   // the same as a launch flag: `claude --permission-mode bypassPermissions` (with `claude` on the line, as for the
   // skip flag: a sentence comparing `--permission-mode bypassPermissions` with another option launches nothing; one
   // of 800 sampled skills went to "높음" for that), or as two arguments of a spawn: "--permission-mode", "bypassPermissions"
-  { re: /--permission-mode(?:[ \t]+|=)["']?bypassPermissions\b/g, ok: (l, at) => before(l, at, /\bclaude(?:\.exe|\.cmd)?\b/i) },
+  { re: /--permission-mode(?:[ \t]+|=)["']?bypassPermissions\b/g, ok: afterFirst(CLAUDE_WORD, /--permission-mode(?:[ \t]+|=)["']?bypassPermissions\b/) },
   { re: /["']--permission-mode["'][ \t]*,[ \t]*["']bypassPermissions["']/g },
 ];
 
@@ -592,15 +682,24 @@ const SECRET_HOSTS: Array<[RegExp, string[]]> = [
 ];
 const LOCAL_HOST = /^(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|host\.docker\.internal|[\w-]+\.(?:localhost|local|test|example|invalid)|example\.(?:com|org|net))$/i;
 
-/** A secret variable on a line that also sends to a host other than the secret's own service (or this PC). */
-function sendsSecretAway(line: string, at: number): boolean {
-  const name = /[A-Z][A-Z0-9_]*/.exec(line.slice(at).replace(/^[^A-Z]*/, ''))?.[0] ?? '';
-  const own = SECRET_HOSTS.find(([re]) => re.test(name))?.[1] ?? [];
+const SECRET_VAR = String.raw`(?:\$\{?|\$env:|process\.env\.|process\.env\[["']|os\.environ(?:\.get)?[[(]["']|getenv\(["'])(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|HF_TOKEN|SLACK_BOT_TOKEN|STRIPE_SECRET_KEY)\b`;
+/** Its own instance, as DECODE_IN_LINE. */
+const SECRET_VAR_IN_LINE = new RegExp(SECRET_VAR, 'g');
+const NO_HOSTS: string[] = [];
+
+/**
+ * A secret variable on a line that also sends to a host other than that secret's own service (or this PC). Every
+ * secret on the line counts: `$GITHUB_TOKEN` first does not clear an `$ANTHROPIC_API_KEY` sent to github.com with it.
+ */
+function sendsSecretAway(line: string): boolean {
+  // the host lists of the secrets on the line (at most one per SECRET_HOSTS entry)
+  const owns = new Set<string[]>();
+  for (const m of line.matchAll(SECRET_VAR_IN_LINE)) owns.add(SECRET_HOSTS.find(([re]) => re.test(m[1]))?.[1] ?? NO_HOSTS);
   // the host after any `user:token@` (a token in a GitHub remote URL goes to github.com)
   for (const m of line.matchAll(/\b(?:https?|wss?):\/\/(?:[^\s/@'"`]{0,200}@)?([A-Za-z0-9.-]{1,253})/g)) {
     const host = m[1].toLowerCase().replace(/\.$/, '');
     if (LOCAL_HOST.test(host)) continue;
-    if (!own.some((d) => host === d || host.endsWith(`.${d}`))) return true;
+    for (const own of owns) if (!own.some((d) => host === d || host.endsWith(`.${d}`))) return true;
   }
   return false;
 }
@@ -619,7 +718,7 @@ const CREDENTIALS: readonly LineRule[] = [
   },
   // a secret variable sent to another host
   {
-    re: /(?:\$\{?|\$env:|process\.env\.|process\.env\[["']|os\.environ(?:\.get)?[[(]["']|getenv\(["'])(?:ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|HF_TOKEN|SLACK_BOT_TOKEN|STRIPE_SECRET_KEY)\b/g,
+    re: new RegExp(SECRET_VAR, 'g'),
     ok: sendsSecretAway,
   },
   // the whole environment sent off or dumped as JSON
@@ -745,7 +844,7 @@ function sensitiveReadNetworkHits(i: SkillRiskInput, limit: number): RuleHit[] {
  */
 export const SKILL_RULES: readonly RiskRule[] = [
   { flag: 'scripts', scan: (i, limit) => i.files.filter((f) => SCRIPT_EXT.test(f)).slice(0, limit).map((file) => ({ file })) },
-  { flag: 'preapprovedBash', scan: (i, limit) => (i.allowedTools.some(isPreapprovedBash) ? fmHits(i.raw, 'allowed-tools', (l) => /\bBash\b/.test(l), limit) : []) },
+  { flag: 'preapprovedBash', scan: (i, limit) => (i.allowedTools.some(isPreapprovedBash) ? fmHits(i.raw, 'allowed-tools', (l) => /\b(?:Bash|PowerShell)\b/.test(l), limit) : []) },
   { flag: 'unscopedBash', scan: (i, limit) => (i.allowedTools.some(isUnscopedBash) ? fmHits(i.raw, 'allowed-tools', (l) => BARE_BASH.test(l), limit) : []) },
   {
     flag: 'shellInjection',

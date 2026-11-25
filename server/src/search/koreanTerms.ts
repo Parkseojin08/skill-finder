@@ -193,38 +193,48 @@ const DROPPED_CHARS = 12;
  */
 export const README_TERMS = new Set(['엑셀', '스프레드시트', '리액트', '워드', '파워포인트', '슬라이드', '테스트', '브라우저', '데이터베이스', '배포', '보안', '디자인', '문서', '이미지', '서버', '깃허브']);
 
+/** Longest first: the first key a token starts with is the longest. */
+const TERM_KEYS = Object.keys(KO_EN).sort((a, b) => b.length - a.length);
+const README_KEYS = TERM_KEYS.filter((k) => README_TERMS.has(k));
+/**
+ * First letters of the keys: a token starting with any other (a Latin word, nearly every README token) matches
+ * none. The README recommendation asks for every token of a README (a 1 MB one took 0.4 s here alone).
+ */
+const KEY_FIRST = new Set(TERM_KEYS.map((k) => k.charAt(0)));
+
 /**
  * Longest dictionary word the token starts with, when what follows it is only an ending ("엑셀로" → 엑셀,
  * "표준" is not 표); else null. `readme`: only README_TERMS, and anything may follow.
  */
 export function koreanTerm(token: string, readme = false): string[] | null {
-  let best: string | null = null;
-  for (const k of Object.keys(KO_EN)) {
-    if (readme ? !README_TERMS.has(k) : !PARTICLES.includes(token.slice(k.length))) continue;
-    if (token.startsWith(k) && (!best || k.length > best.length)) best = k;
-  }
-  return best ? KO_EN[best] : null;
+  if (!KEY_FIRST.has(token.charAt(0))) return null;
+  for (const k of readme ? README_KEYS : TERM_KEYS)
+    if (token.startsWith(k) && (readme || PARTICLES.includes(token.slice(k.length)))) return KO_EN[k];
+  return null;
 }
 
 /** Words longer than this are not split (a pasted sentence without spaces would only waste time). */
 const SPLIT_MAX_CHARS = 40;
+// longest keys first: with as many pieces either way, the first found stays, so "문서화" is one word
+// (documentation) rather than 문서 + an ending, whatever order the dictionary lists them in
+const SPLIT_KEYS = [...Object.keys(KO_EN), ...EMPTY_WORDS].sort((a, b) => b.length - a.length);
 
 /**
  * Splits a Korean word into dictionary words and empty words, each optionally followed by one ending
  * ("코드리뷰" → 코드 + 리뷰, "엑셀표추출해줘" → 엑셀 + 표 + 추출 + 해줘), in the fewest pieces. Null unless
- * the whole word is covered: "표준" is not 표 + something, "서버리스" is not 서버.
+ * the whole word is covered: "표준" is not 표 + something, "서버리스" is not 서버. `afterLatin`: the word comes
+ * right after a Latin word or number, whose ending it may start with ("pdf로변환" → 로 + 변환); the ending costs
+ * no piece, so a dictionary word starting the same way still wins ("git로그" is 로그, not 로 + 그).
  */
-function splitKorean(word: string): Array<{ key: string; en: string[] | null }> | null {
+function splitKorean(word: string, afterLatin = false): Array<{ key: string; en: string[] | null }> | null {
   if (word.length > SPLIT_MAX_CHARS) return null;
-  // longest keys first: with as many pieces either way, the first found stays, so "문서화" is one word
-  // (documentation) rather than 문서 + an ending, whatever order the dictionary lists them in
-  const keys = [...Object.keys(KO_EN), ...EMPTY_WORDS].sort((a, b) => b.length - a.length);
   const best: Array<Array<{ key: string; en: string[] | null }> | null> = Array(word.length + 1).fill(null);
   best[0] = [];
+  if (afterLatin) for (const e of ENDINGS) if (word.startsWith(e) && !best[e.length]) best[e.length] = [];
   for (let i = 0; i < word.length; i++) {
     const here = best[i];
     if (!here) continue;
-    for (const k of keys) {
+    for (const k of SPLIT_KEYS) {
       if (!word.startsWith(k, i)) continue;
       for (const e of ['', ...ENDINGS]) {
         if (e && !word.startsWith(e, i + k.length)) continue;
@@ -256,24 +266,27 @@ export function koreanSuggestion(query: string): KoreanSuggestion | null {
   let translated = false;
   for (const token of query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
     out.push(...(token.match(/[a-z0-9]+/g) ?? []).filter((w) => w.length >= 2));
-    const korean = token.replace(/[a-z0-9]+/g, ''); // "pdf에서" → "에서", an ending: nothing to translate
-    if (!korean || ENDINGS.includes(korean)) continue;
-    const pieces = splitKorean(korean);
-    if (!pieces) {
-      dropped.push(korean);
-      continue;
-    }
-    for (const p of pieces) {
-      if (!p.en) {
-        if (!REQUEST_WORDS.has(p.key)) dropped.push(p.key);
+    const runs = token.split(/[a-z0-9]+/); // a run with i > 0 comes right after a Latin word or number
+    for (let i = 0; i < runs.length; i++) {
+      const korean = runs[i];
+      if (!korean || ENDINGS.includes(korean)) continue; // "pdf에서" → "에서", an ending: nothing to translate
+      const pieces = splitKorean(korean, i > 0);
+      if (!pieces) {
+        dropped.push(korean);
         continue;
       }
-      // two words at most, the second only if it is not a form of the first: more would lower each result's
-      // share of matching words and narrow the all-words search
-      const [a, b] = p.en;
-      out.push(a);
-      if (b && !b.startsWith(a) && !a.startsWith(b)) out.push(b);
-      translated = true;
+      for (const p of pieces) {
+        if (!p.en) {
+          if (!REQUEST_WORDS.has(p.key)) dropped.push(p.key);
+          continue;
+        }
+        // two words at most, the second only if it is not a form of the first: more would lower each result's
+        // share of matching words and narrow the all-words search
+        const [a, b] = p.en;
+        out.push(a);
+        if (b && !b.startsWith(a) && !a.startsWith(b)) out.push(b);
+        translated = true;
+      }
     }
   }
   const words = [...new Set(out)];

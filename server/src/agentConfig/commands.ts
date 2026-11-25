@@ -128,27 +128,130 @@ function maskQuery(s: string): string {
 }
 
 /**
- * Args as shown and copied: maskSecrets (tokens, `KEY=value`, the home folder as ~), then the value after an option
- * named like a secret (`--api-key xyz`, `--token=xyz`, `API_KEY=xyz`) and secret-looking URL query values.
+ * The password of every `scheme://user:password@host` in a token. One forward pass; an authority ends at `/`, `?`,
+ * `#` or white space, so `http://h:8080/@scope` is left alone. A bare token as user name (`https://TOKEN@host`) is not
+ * recognised (maskSecrets knows GitHub's), nor a password with a raw `/`.
  */
-export function maskArgs(args: readonly string[]): string[] {
-  return hideValues(args.map(maskSecrets));
+function maskUserinfo(s: string): string {
+  if (!s.includes('://')) return s;
+  const parts: string[] = [];
+  let done = 0;
+  for (let at = s.indexOf('://'); at >= 0; ) {
+    let end = at + 3;
+    let colon = -1;
+    let amp = -1;
+    for (; end < s.length; end++) {
+      const ch = s[end];
+      if (ch === '/' || ch === '?' || ch === '#' || ch <= ' ') break;
+      if (ch === ':' && colon < 0) colon = end;
+      else if (ch === '@') amp = end;
+    }
+    if (colon >= 0 && amp > colon) {
+      parts.push(s.slice(done, colon + 1), MASK);
+      done = amp;
+    }
+    at = s.indexOf('://', end);
+  }
+  return done ? parts.join('') + s.slice(done) : s;
 }
 
-/** The value after a secret-named option, of a secret-named `KEY=`, and secret query values. */
-function hideValues(args: readonly string[]): string[] {
+const HEADER_NAME = /^[A-Za-z0-9_-]+$/;
+const AUTH_SCHEME = /^(basic|bearer|digest|token|negotiate)$/i;
+const HEADER_FLAGS = new Set(['-H', '--header', '--headers']);
+const isSpace = (ch: string | undefined) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+
+/**
+ * Args as shown and copied: maskSecrets (tokens, `KEY=value`, the home folder as ~), then the value after an option
+ * named like a secret (`--api-key xyz`, `--token=xyz`, `API_KEY=xyz`), a secret-named header's value
+ * (`X-API-Key: v`, `Authorization: Basic v`), a URL's password, `curl -u user:pw` and secret-looking URL query values.
+ * An arg holding a whole shell line (`sh -c "…"`) is read word by word as maskLine does.
+ */
+export function maskArgs(args: readonly string[]): string[] {
+  return hideValues(args.map(maskSecrets), true);
+}
+
+/** maskLine without maskSecrets: words masked, spacing kept. */
+function hideWords(line: string): string {
+  const words = line.split(/(\s+)/);
+  const masked = hideValues(words.filter((_, k) => k % 2 === 0), false);
+  return words.map((w, k) => (k % 2 === 0 ? masked[k / 2] : w)).join('');
+}
+
+/**
+ * The value after a secret-named option, of a secret-named `KEY=` or header, a URL's password and secret query
+ * values. Errs towards hiding: a word after `session:` in an echo line is covered too (display only; the rules run on
+ * the line as written). `argv`: each token is one argument (maskArgs), not a word of a shell line.
+ */
+function hideValues(args: readonly string[], argv: boolean): string[] {
   const out: string[] = [];
-  let hideNext = false;
+  // 'value': the whole next token; 'header': the next word, an auth scheme word (Basic) kept and the one after it hidden
+  let hideNext: false | 'value' | 'header' = false;
+  let headerFlag = false;
+  let curl = false;
+  let userNext = false;
   for (let a of args) {
+    if (hideNext === 'header' && AUTH_SCHEME.test(unquote(a))) {
+      out.push(a);
+      continue;
+    }
     if (hideNext) {
       out.push(MASK);
       hideNext = false;
+      headerFlag = false;
       continue;
     }
+    const afterHeaderFlag = headerFlag;
+    headerFlag = HEADER_FLAGS.has(a);
+    // curl -u name:password
+    if (userNext) {
+      userNext = false;
+      const c = a.indexOf(':');
+      if (c > 0) {
+        out.push(`${a.slice(0, c + 1)}${MASK}`);
+        continue;
+      }
+    }
+    if (programName(a) === 'curl') curl = true;
+    else if (curl && (a === '-u' || a === '--user')) userNext = true;
+    // a header: `Name: value` (one arg), `Name:` (a word, the value follows), `Name:value` after -H or `--header=`
+    const prefix = a.startsWith('--header=') ? 9 : a.startsWith('-H=') ? 3 : 0;
+    let q = prefix;
+    while (a[q] === '"' || a[q] === "'") q++;
+    const colon = a.indexOf(':', q);
+    if (colon > q && a[colon + 1] !== '/' && HEADER_NAME.test(a.slice(q, colon)) && SECRET_NAME.test(a.slice(q, colon))) {
+      const rest = a.slice(colon + 1);
+      if (rest === '') {
+        hideNext = 'header';
+        out.push(a);
+        continue;
+      }
+      if (isSpace(rest[0])) {
+        out.push(`${a.slice(0, colon)}: ${MASK}`);
+        continue;
+      }
+      if (afterHeaderFlag || prefix) {
+        out.push(`${a.slice(0, colon + 1)}${MASK}`);
+        continue;
+      }
+    }
+    let applied = false;
     const eq = a.indexOf('=');
-    if (eq > 0 && SECRET_NAME.test(a.slice(0, eq)) && !a.slice(0, eq).includes('/')) a = `${a.slice(0, eq)}=${MASK}`;
-    else if (isFlag(a) && SECRET_NAME.test(a)) hideNext = true;
-    out.push(maskQuery(a));
+    if (eq > 0) {
+      const pre = a.slice(0, eq);
+      // the key after the last white space (`/usr/bin/env TOKEN=x` as one arg), or the whole text before `=`
+      const sp = Math.max(pre.lastIndexOf(' '), pre.lastIndexOf('\t'));
+      const key = pre.slice(sp + 1);
+      if ((SECRET_NAME.test(key) && !key.includes('/')) || (SECRET_NAME.test(pre) && !pre.includes('/'))) {
+        a = `${pre}=${MASK}`;
+        applied = true;
+      }
+    }
+    if (!applied && isFlag(a) && SECRET_NAME.test(a)) {
+      hideNext = 'value';
+      applied = true;
+    }
+    if (argv && !applied && /\s/.test(a)) out.push(hideWords(a));
+    else out.push(maskQuery(maskUserinfo(a)));
   }
   return out;
 }
@@ -156,9 +259,7 @@ function hideValues(args: readonly string[]): string[] {
 /** A whole shell line (a hook command) masked word by word, its spacing kept. */
 export function maskLine(line: string): string {
   // maskSecrets once on the whole line (per word it costs its regular expressions a quarter million times)
-  const words = maskSecrets(line).split(/(\s+)/);
-  const masked = hideValues(words.filter((_, k) => k % 2 === 0));
-  return words.map((w, k) => (k % 2 === 0 ? masked[k / 2] : w)).join('');
+  return hideWords(maskSecrets(line));
 }
 
 /** A remote server's host (no path, no query: they can carry keys); null when it is not a URL. */

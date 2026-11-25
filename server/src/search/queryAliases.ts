@@ -23,7 +23,8 @@ export function queryAliases(query: string): Map<string, string[]> {
   const words: string[] = query.toLowerCase().match(/[a-z0-9]+/g) ?? [];
   const out = new Map<string, string[]>();
   for (const w of words) {
-    const a = QUERY_ALIASES[w];
+    // own entries only: "constructor" found Object.prototype's (a function) and threw "a is not iterable"
+    const a = Object.hasOwn(QUERY_ALIASES, w) ? QUERY_ALIASES[w] : undefined;
     if (a) out.set(w, [...a]);
   }
   if (words.includes('word') && words.some((w) => DOC_WORDS.has(w))) {

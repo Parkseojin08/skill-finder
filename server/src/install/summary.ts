@@ -16,7 +16,7 @@ export type InstallSummary = {
 
 export function installSummary(s: SkillRow, lookup: Lookup, name = s.name): InstallSummary {
   const plugin = lookup.plugin(s.plugin_id);
-  const plan = planInstall(s, plugin, lookup.marketplace(plugin?.marketplace));
+  const plan = planInstall(s, plugin, lookup);
   return {
     id: s.id,
     name,

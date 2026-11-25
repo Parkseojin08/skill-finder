@@ -64,19 +64,29 @@ const SHORT = (sha: string | null) => (sha ? sha.slice(0, 7) : '?');
 /**
  * The install was refused because the repo moved after the check (B6, decision 11): what moved, and what the check of
  * the new commit found that the old one did not. The install tab has the new check; the confirm dialog opens again.
+ * Nothing moved but a plugin brings skills that had not been checked (R2-2): those, checked now.
  */
 export function ChangedNote({ changed }: { changed: ChangedSinceScan }) {
   const what = { marketplace: t('마켓플레이스'), plugin: t('플러그인 저장소'), skill: t('저장소') } as const;
+  const unchecked = changed.changes.length === 0;
   return (
     <div className="warn-box" role="alert">
-      <b>{t('검사 후 바뀜')}</b> — {t('위험 검사를 한 뒤 저장소가 바뀌어 설치하지 않았습니다. 새 커밋을 다시 검사했습니다.')}
-      <ul className="scan-findings">
-        {changed.changes.map((c, i) => (
-          <li key={i}>
-            {what[c.what]} <code>{c.repo}</code> <code>{SHORT(c.checked)}</code> → <code>{SHORT(c.now)}</code>
-          </li>
-        ))}
-      </ul>
+      {unchecked ? (
+        <>
+          <b>{t('검사하지 않은 스킬')}</b> — {t('함께 설치되는 스킬 중 검사하지 않은 것이 있어 설치하지 않았습니다. 그 스킬을 검사했습니다.')}
+        </>
+      ) : (
+        <>
+          <b>{t('검사 후 바뀜')}</b> — {t('위험 검사를 한 뒤 저장소가 바뀌어 설치하지 않았습니다. 새 커밋을 다시 검사했습니다.')}
+          <ul className="scan-findings">
+            {changed.changes.map((c, i) => (
+              <li key={i}>
+                {what[c.what]} <code>{c.repo}</code> <code>{SHORT(c.checked)}</code> → <code>{SHORT(c.now)}</code>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
       {changed.gone && <p>{t('새 커밋에는 이 스킬(플러그인)이 없습니다. 설치하지 마세요.')}</p>}
       {changed.newFlags.length > 0 ? (
         <p>

@@ -36,6 +36,10 @@
     cursor: pointer;
     text-align: left;
   }
+  /* the pointer's row (CSS only: Enter picks the keyboard's row below, which wins when both apply) */
+  .suggest-list li:hover {
+    background: var(--surface-hover);
+  }
   .suggest-list li.active {
     background: var(--neon-soft);
     color: var(--text);

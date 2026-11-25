@@ -64,6 +64,10 @@ export async function collectPopularRepos(ctx: AppContext, ctl: JobControl, back
   const due = [...top, ...partial].filter((repo) => force || !state.repos[repo] || now - Date.parse(state.repos[repo].checkedAt) > RECHECK_MS);
   ctl.addTotal(due.length);
 
+  // Saved as repos are read, with the old lastRunAt: an app closed midway used to lose every commit read so far, and
+  // the next start (which resumes while lastRunAt is over a day old) read all of them again.
+  const save = () => ctx.store.setSetting(STATE_KEY, state);
+
   // 2. index their skills (yields to searches when running in the background)
   await pool(
     due,
@@ -74,7 +78,11 @@ export async function collectPopularRepos(ctx: AppContext, ctl: JobControl, back
       try {
         const prev = state.repos[repo];
         const r = await ctx.indexer.indexRepo(repo, { unchangedSince: force ? null : prev?.sha });
-        state.repos[repo] = { checkedAt: new Date().toISOString(), skills: r.unchanged ? (prev?.skills ?? 0) : r.skills, ...(r.sha ? { sha: r.sha } : {}) };
+        // sha null: a SKILL.md could not be read. Not recorded, so the next run reads the repo again (D#3a25); an
+        // entry left behind would also keep it out of the partial list above.
+        if (r.sha) state.repos[repo] = { checkedAt: new Date().toISOString(), skills: r.unchanged ? (prev?.skills ?? 0) : r.skills, sha: r.sha };
+        else delete state.repos[repo];
+        if (!r.unchanged) save(); // an unchanged repo costs one ref lookup to redo: no write of its own
         ctl.tick();
       } catch (err) {
         ctl.tick(`${repo}: ${String((err as Error).message ?? err).slice(0, 200)}`);
@@ -83,5 +91,5 @@ export async function collectPopularRepos(ctx: AppContext, ctl: JobControl, back
     () => ctl.cancelled,
   );
   state.lastRunAt = new Date().toISOString();
-  ctx.store.setSetting(STATE_KEY, state);
+  save();
 }

@@ -12,6 +12,8 @@ import { gitTree, lsRemote, type RemoteRef, type TreeEntry } from './gitTree.ts'
 /** Tree entries the tree cache may hold (perf debate 1-3); kubernetes, the largest seen, has about 42,000. */
 export const TREE_CACHE_ENTRIES = 50_000;
 const REF_TTL_MS = 10 * 60 * 1000;
+/** "No commit" is kept only this long: it is also what an offline moment answers, and the retry must reach the network. */
+const REF_MISS_TTL_MS = 5_000;
 
 export type RepoTree = {
   repo: string;
@@ -131,7 +133,9 @@ export class GitHub {
   private readonly searchInFlight = new Map<string, Promise<unknown>>();
   /** Bounded by tree entries, not count (perf debate 1-3): ~175 bytes each, so about 9MB at most. */
   private readonly treeCache = new SizedCache<RepoTree>({ maxSize: TREE_CACHE_ENTRIES, ttlMs: 30 * 60 * 1000, sizeOf: (t) => t.entries.length });
-  private readonly refCache = new Map<string, { at: number; value: Promise<RemoteRef | null> }>();
+  private readonly refCache = new Map<string, { at: number; value: Promise<RemoteRef | null>; miss?: boolean }>();
+  /** `git ls-remote`; a field so tests can stand in for the process. */
+  remoteRef: typeof lsRemote = lsRemote;
   /** raw.githubusercontent.com answers bursts of hundreds of parallel downloads with 429s; keep it civil. */
   private readonly rawSlots = new Semaphore(24);
   /** raw.githubusercontent.com said 429: no download starts before this time. */
@@ -236,21 +240,37 @@ export class GitHub {
     throw new GitHubError('GitHub API 재시도 실패', 429);
   }
 
+  /** The cached answer while fresh: a commit for REF_TTL_MS, "none" (missing or unreachable) for REF_MISS_TTL_MS. */
+  private freshRef(key: string): Promise<RemoteRef | null> | undefined {
+    const hit = this.refCache.get(key);
+    return hit && Date.now() - hit.at < (hit.miss ? REF_MISS_TTL_MS : REF_TTL_MS) ? hit.value : undefined;
+  }
+
   /**
    * Commit SHA for a ref (or default branch), cached for 10 minutes: the commits API with a token
-   * (~0.4s), otherwise `git ls-remote` (a process spawn, ~0.6–1s on Windows).
+   * (~0.4s), otherwise `git ls-remote` (a process spawn, ~0.6–1s on Windows). A null answer is kept for
+   * seconds only: ls-remote fails the same way offline as for a missing repo, and it used to make the sync that
+   * reruns when the network is back fail again from the cache.
    */
   resolveRef(repo: string, ref?: string | null): Promise<RemoteRef | null> {
     const key = `${repo.toLowerCase()}@${ref ?? 'HEAD'}`;
-    const hit = this.refCache.get(key);
-    if (hit && Date.now() - hit.at < REF_TTL_MS) return hit.value;
+    const hit = this.freshRef(key);
+    if (hit) return hit;
     const value = this.shaViaApi(repo, ref ?? 'HEAD')
-      .then((sha) => (sha ? { sha, defaultBranch: null } : lsRemote(repo, ref)))
-      .catch(() => lsRemote(repo, ref))
+      .then((sha) => (sha ? { sha, defaultBranch: null } : this.remoteRef(repo, ref)))
+      .catch(() => this.remoteRef(repo, ref))
       .catch(() => null);
-    this.refCache.set(key, { at: Date.now(), value });
+    const entry: { at: number; value: Promise<RemoteRef | null>; miss?: boolean } = { at: Date.now(), value };
+    this.refCache.set(key, entry);
+    // marked only once it has answered: while pending it is a normal entry, so callers at the same moment share it
+    void value.then((v) => {
+      if (v == null) {
+        entry.miss = true;
+        entry.at = Date.now();
+      }
+    });
     // expired commits are dropped, not only skipped (they used to stay for the life of the app)
-    if (this.refCache.size > 200) for (const [k, v] of this.refCache) if (Date.now() - v.at >= REF_TTL_MS) this.refCache.delete(k);
+    if (this.refCache.size > 200) for (const k of this.refCache.keys()) if (!this.freshRef(k)) this.refCache.delete(k);
     return value;
   }
 
@@ -283,6 +303,14 @@ export class GitHub {
   async getTreeAtHead(repo: string): Promise<RepoTree> {
     if (!REPO_RE.test(repo)) throw new Error(`invalid repo: ${repo}`);
     if (this.hasToken && this.coreAvailable(50)) {
+      // Head already known (a sync or an earlier lookup): its tree by that commit, cached or one by-SHA call. The
+      // HEAD tree used to be fetched anyway and stored under the cached commit, which a push in between made wrong.
+      const known = this.freshRef(`${repo.toLowerCase()}@HEAD`);
+      if (known) {
+        const ref = await known;
+        if (!ref) throw new Error(`저장소를 찾을 수 없습니다: ${repo}`);
+        return this.getTree(repo, ref.sha);
+      }
       const [ref, entries] = await Promise.all([this.resolveRef(repo, null), this.treeViaApi(repo, 'HEAD').catch(() => null)]);
       if (!ref) throw new Error(`저장소를 찾을 수 없습니다: ${repo}`);
       const key = `${repo.toLowerCase()}@${ref.sha}`;
@@ -407,7 +435,15 @@ export class GitHub {
           });
           return row;
         }
-        if (res.status === 404 && cached) markRepoGone(this.store, cached.full_name);
+        if (res.status === 404 && cached) {
+          // Known before: what we had stays (as on the GraphQL path) and it is asked again in a day. Without the
+          // date every search that showed the repo spent a call on the same 404.
+          this.store.transaction(() => {
+            markRepoGone(this.store, cached.full_name);
+            this.store.touchRepo(cached.full_name);
+          });
+          return { ...cached, fetched_at: new Date().toISOString() };
+        }
         return cached ?? null;
       }
       const j = (await res.json()) as {
@@ -493,7 +529,9 @@ export class GitHub {
     let watched: Map<string, WatchedRepo> | null = null;
     // known repos GraphQL did not find: asked once more (REST, or git without a token) before they are marked gone
     const confirmGone: string[] = [];
-    list.forEach((repo, i) => {
+    // One commit per batch (the body is synchronous): five autocommitted writes a repo held the event loop about
+    // 0.2 s per 100 repos, against 2 ms in one transaction.
+    this.store.transaction(() => list.forEach((repo, i) => {
       const g = body.data?.[`r${i}`];
       const cached = this.store.getRepo(repo);
       const base = { full_name: cached?.full_name ?? repo, etag: cached?.etag ?? null, fetched_at: at };
@@ -536,7 +574,7 @@ export class GitHub {
         stored++;
       }
       // any other error (a timeout, a permission problem) leaves the row as it was
-    });
+    }));
     for (const name of confirmGone) {
       if ((await this.repoExists(name).catch(() => null)) === false) markRepoGone(this.store, name, at);
     }

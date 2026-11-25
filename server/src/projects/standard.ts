@@ -7,7 +7,7 @@ import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
-import { listClaudePlugins } from '../agentConfig/read.ts';
+import { listClaudePlugins, type PluginState } from '../agentConfig/read.ts';
 import { agentFolders, agentRef, CLAUDE_CODE, type AgentRef } from '../install/agents.ts';
 import { lockSkillId, pathKey, readLockEntries, skillFolderName, type LockEntry } from '../install/installed.ts';
 
@@ -208,7 +208,8 @@ const blank = (kind: StandardItem['kind'], name: string, status: StandardStatus)
 /** Whether `child` (a real path) is inside `root` (a real path). */
 const inside = (root: string, child: string) => child === root || child.startsWith(root.endsWith(sep) ? root : root + sep);
 
-export type StandardOptions = { home?: string };
+/** `plugins`: listClaudePlugins' answer for this folder when the caller has it already (the project list). */
+export type StandardOptions = { home?: string; plugins?: PluginState[] };
 
 /** The standard of one project folder (an existing absolute directory: the route checks it). */
 export async function projectStandard(projectPath: string, opts: StandardOptions = {}): Promise<ProjectStandard> {
@@ -298,7 +299,7 @@ export async function projectStandard(projectPath: string, opts: StandardOptions
   const known = knownMarketplaces(home);
   const isKnown = (m: string | null) => !!m && (known.has(m) || BUILT_IN_MARKETS.has(m));
   const wanted = [...settings.enabled].filter(([, on]) => on).map(([id]) => id);
-  const installed = lock || settings.state === 'read' ? await listClaudePlugins({ home, projectPath }) : [];
+  const installed = lock || settings.state === 'read' ? (opts.plugins ?? (await listClaudePlugins({ home, projectPath }))) : [];
   for (const id of wanted) {
     const market = marketOf(id);
     const item: StandardItem = { ...blank('plugin', id, 'ok'), marketplace: market };

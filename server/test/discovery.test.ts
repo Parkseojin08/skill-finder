@@ -86,6 +86,22 @@ describe('§5.2 플러그인 규칙', () => {
     const d = discoverPluginSkills(index, '', { skills: './x' }, null);
     assert.deepEqual(d.skillDirs, ['x/s']);
   });
+
+  it('marketplace.json을 내려받지 못하면 실패하고, 잘못된 marketplace.json은 전처럼 plugin.json이나 일반 규칙으로 본다 (점검 R1-3)', async () => {
+    const files: fx.FakeTree = { '.claude-plugin/marketplace.json': '{ not json', 'skills/a/SKILL.md': '---\nname: a\ndescription: A does things.\n---\nBody.\n' };
+    const { index, read } = load(files);
+    // a failed download (the reader throws; null would be a file that is not there)
+    const failing = async (p: string) => {
+      if (p === '.claude-plugin/marketplace.json') throw new Error('o/r/.claude-plugin/marketplace.json 읽기 실패 (500)');
+      return read(p);
+    };
+    await assert.rejects(discoverRepo(index, failing, genericValidator), /읽기 실패 \(500\)/);
+    const d = await discoverRepo(index, read, genericValidator);
+    assert.deepEqual([d.mode, d.marketplaceName, d.generic.map((g) => g.dirPath)], ['generic', null, ['skills/a']]);
+    const withPlugin = load({ ...files, '.claude-plugin/plugin.json': '{"name":"p"}' });
+    const p = await discoverRepo(withPlugin.index, withPlugin.read, genericValidator);
+    assert.deepEqual([p.mode, p.plugins.map((x) => [x.name, x.skillDirs])], ['plugin', [['p', ['skills/a']]]]);
+  });
 });
 
 describe('§5.3 일반 저장소 규칙', () => {

@@ -17,6 +17,12 @@ import { buildResultItem, githubSource, marketplaceSource, storeLookup, type Res
  * SKILL.md, downloads → stars order with a suspected download count taken as unknown (F18). Nothing goes to the
  * network: star counts are the stored ones, whatever their age (a search would ask GitHub again).
  *
+ * A list's filter (category, source, marketplace, repo, owner, collection, plugins) looks at every visible copy of
+ * a SKILL.md, as a search's facets do before copies merge: the card shows the best copy that matches, with the
+ * downloads and links of the matching copies only. Filtering the one representative alone left a skill out of its
+ * own repo's or marketplace's list whenever a better-ranked copy lived elsewhere (audit R1-1). The first screen's
+ * counts follow the same rule, so each tile says what its list holds.
+ *
  * Categories are not stored (D#4c1f keeps them rule-based and recomputed); they are computed for the whole index
  * once per index generation and kept in memory with the rest of what browsing filters on.
  */
@@ -77,12 +83,17 @@ type Entry = {
   categories: Category[];
 };
 
-/** One card: the representative copy of a SKILL.md, with the trusted downloads of all its visible copies. */
-type Card = { rep: Entry; installs: number | null; suspect: InstallsSuspect | null; copies: Entry[] };
+/**
+ * One card: the representative copy of a SKILL.md (`key`), with the trusted downloads of its `copies` (all the
+ * visible ones, or in a filtered list those that match).
+ */
+type Card = { key: string; rep: Entry; installs: number | null; suspect: InstallsSuspect | null; copies: Entry[] };
 
 type Index = { gen: number; at: number; entries: Entry[]; pluginSize: Map<string, number>; visible: Map<string, { cards: Card[]; hidden: Hidden }> };
-/** Left out under the limits, one entry per SKILL.md not shown through another copy: counted per view. */
-type Hidden = { risky: Entry[]; low: Entry[]; unknown: Entry[]; prefs: Entry[] };
+type Keyed = { k: string; e: Entry };
+/** Every copy left out under the limits, with its SKILL.md's key: each list counts those it would have shown, once per SKILL.md
+ * (the plugins list: once per plugin without a card). */
+type Hidden = { risky: Keyed[]; low: Keyed[]; unknown: Keyed[]; prefs: Keyed[] };
 
 const indexes = new WeakMap<Store, Index>();
 
@@ -190,12 +201,12 @@ function visibleCards(ix: Index, maxRisk: RiskLevel, minStars: number, owners: O
   if (hit) return hit;
   const exempt = (e: Entry) => e.tier === 'official' || e.tier === 'partner';
   const starsPass = (e: Entry) => minStars <= 0 || exempt(e) || (e.stars != null && e.stars >= minStars);
-  const risky: Array<{ k: string; e: Entry }> = [];
-  const low: Array<{ k: string; e: Entry }> = [];
-  const unknown: Array<{ k: string; e: Entry }> = [];
-  const prefs: Array<{ k: string; e: Entry }> = [];
+  const risky: Keyed[] = [];
+  const low: Keyed[] = [];
+  const unknown: Keyed[] = [];
+  const prefs: Keyed[] = [];
   const groups = new Map<string, Entry[]>();
-  const order: Entry[][] = [];
+  const order: Array<{ k: string; g: Entry[] }> = [];
   for (const e of ix.entries) {
     const k = e.mdSha ?? `id:${e.id}`;
     if (owners.anyHidden && owners.hidden(e.repo)) {
@@ -217,26 +228,30 @@ function visibleCards(ix: Index, maxRisk: RiskLevel, minStars: number, owners: O
     else {
       const list = [e];
       groups.set(k, list);
-      order.push(list);
+      order.push({ k, g: list });
     }
   }
-  const cards: Card[] = order.map((g) => {
-    // the representative as in search's dedupeByContent: trust, then a marketplace plugin, then downloads
-    const rep = g.length === 1 ? g[0] : [...g].sort((a, b) => TRUST_SCORE[b.tier] - TRUST_SCORE[a.tier] || Number(b.isPlugin) - Number(a.isPlugin) || (b.installs ?? 0) - (a.installs ?? 0))[0];
-    const known = g.filter((x) => x.installs != null);
-    const installs = known.length ? known.reduce((n, x) => n + x.installs!, 0) : null;
-    return { rep, installs, suspect: installs == null ? (rep.suspect ?? g.find((x) => x.suspect)?.suspect ?? null) : null, copies: g };
-  });
+  const cards: Card[] = order.map(({ k, g }) => toCard(k, g));
   cards.sort(byCard);
-  // a SKILL.md shown under another copy is not counted as hidden; one per SKILL.md otherwise
-  const shown = new Set(groups.keys());
-  const only = (list: Array<{ k: string; e: Entry }>) => {
-    const seen = new Set<string>();
-    return list.filter((x) => !shown.has(x.k) && !seen.has(x.k) && (seen.add(x.k), true)).map((x) => x.e);
-  };
-  const out = { cards, hidden: { risky: only(risky), low: only(low), unknown: only(unknown), prefs: only(prefs) } };
+  // what is hidden is counted per list (browse): a SKILL.md that list shows through another copy is not counted
+  const out = { cards, hidden: { risky, low, unknown, prefs } };
   ix.visible.set(key, out);
   return out;
+}
+
+/** The representative as in search's dedupeByContent: trust, then a marketplace plugin, then downloads. */
+const repBefore = (a: Entry, b: Entry) => TRUST_SCORE[b.tier] - TRUST_SCORE[a.tier] || Number(b.isPlugin) - Number(a.isPlugin) || (b.installs ?? 0) - (a.installs ?? 0);
+/** The first of the best copies (`copies` is not empty). */
+function bestCopy(copies: Entry[]): Entry {
+  let rep = copies[0];
+  for (const e of copies) if (repBefore(e, rep) < 0) rep = e;
+  return rep;
+}
+function toCard(key: string, copies: Entry[]): Card {
+  const rep = bestCopy(copies);
+  let installs: number | null = null;
+  for (const e of copies) if (e.installs != null) installs = (installs ?? 0) + e.installs;
+  return { key, rep, installs, suspect: installs == null ? (rep.suspect ?? copies.find((x) => x.suspect)?.suspect ?? null) : null, copies };
 }
 
 /** The time after which a first-seen skill counts as new: a week ago, or a day after tracking began if later. */
@@ -248,15 +263,18 @@ export function newSince(store: Store, now = Date.now()): number {
   return Math.max(now - NEW_DAYS * DAY_MS, tracked + FIRST_SEEN_GRACE_MS);
 }
 
-function matches(q: BrowseQuery, e: Entry, since: number, pluginSize: Map<string, number>): boolean {
+/** Comes with a plugin that installs at least two skills. */
+const inBundle = (e: Entry, pluginSize: Map<string, number>) => !!e.pluginId && (pluginSize.get(e.pluginId) ?? 0) >= 2;
+
+/** Whether this copy belongs in the list. ("new" is not asked here: it is the card's own property, see browse.) */
+function matches(q: BrowseQuery, e: Entry, pluginSize: Map<string, number>): boolean {
   if (q.cat && !e.categories.includes(q.cat)) return false;
   if (q.trust && e.tier !== q.trust) return false;
   if (q.marketplace && e.marketplace !== q.marketplace) return false;
   if (q.repo && e.repoLower !== q.repo.toLowerCase()) return false;
   if (q.owner && e.owner !== q.owner.toLowerCase()) return false;
   if (q.section === 'anthropic' && e.repoLower !== ANTHROPIC_COLLECTION) return false;
-  if (q.section === 'new' && !(e.firstSeen != null && e.firstSeen >= since)) return false;
-  if (q.section === 'plugins' && !(e.pluginId && (pluginSize.get(e.pluginId) ?? 0) >= 2)) return false;
+  if (q.section === 'plugins' && !inBundle(e, pluginSize)) return false;
   return true;
 }
 
@@ -279,6 +297,7 @@ export type BrowseList = {
   total: number;
   page: number;
   pageSize: number;
+  /** The hidden counts are cards the limit leaves out (in the plugins list one per plugin, not per skill). */
   hiddenHighRisk: number;
   hiddenLowStars: number;
   hiddenUnknownStars: number;
@@ -295,6 +314,7 @@ export function browse(store: Store, q: BrowseQuery, now = Date.now()): BrowseOv
   const owners = ownerFilter(store, { showHidden: q.showHidden });
   const { cards, hidden } = visibleCards(ix, maxRisk, minStars, owners);
   const since = newSince(store, now);
+  const isNew = (e: Entry) => e.firstSeen != null && e.firstSeen >= since;
   if (q.section === 'overview') {
     const cats = new Map<Category, number>(CATEGORIES.map((c) => [c, 0]));
     const trust = new Map<BrowseTrust, number>(BROWSE_TRUST.map((t) => [t, 0]));
@@ -302,14 +322,27 @@ export function browse(store: Store, q: BrowseQuery, now = Date.now()): BrowseOv
     const plugins = new Set<string>();
     let anthropic = 0;
     let fresh = 0;
+    const bump = <K>(m: Map<K, number>, k: K) => m.set(k, (m.get(k) ?? 0) + 1);
     for (const c of cards) {
       const e = c.rep;
-      for (const cat of e.categories) cats.set(cat, (cats.get(cat) ?? 0) + 1);
-      if (e.tier !== 'other') trust.set(e.tier, (trust.get(e.tier) ?? 0) + 1);
-      if (e.marketplace) mps.set(e.marketplace, (mps.get(e.marketplace) ?? 0) + 1);
-      if (e.repoLower === ANTHROPIC_COLLECTION) anthropic++;
-      if (e.firstSeen != null && e.firstSeen >= since) fresh++;
-      if (e.pluginId && (ix.pluginSize.get(e.pluginId) ?? 0) >= 2) plugins.add(e.pluginId);
+      if (isNew(e)) fresh++;
+      if (c.copies.length === 1) {
+        for (const cat of e.categories) bump(cats, cat);
+        if (e.tier !== 'other') bump(trust, e.tier);
+        if (e.marketplace) bump(mps, e.marketplace);
+        if (e.repoLower === ANTHROPIC_COLLECTION) anthropic++;
+        if (inBundle(e, ix.pluginSize)) plugins.add(e.pluginId!);
+        continue;
+      }
+      // several copies: once under each value any of them has, since that value's list shows the card through
+      // that copy (so each tile's count is its list's total; the source and category tiles may overlap)
+      for (const cat of new Set(c.copies.flatMap((x) => x.categories))) bump(cats, cat);
+      for (const tier of new Set(c.copies.map((x) => x.tier))) if (tier !== 'other') bump(trust, tier);
+      for (const mp of new Set(c.copies.map((x) => x.marketplace))) if (mp) bump(mps, mp);
+      if (c.copies.some((x) => x.repoLower === ANTHROPIC_COLLECTION)) anthropic++;
+      // the plugins list shows the card under its best bundle copy's plugin
+      const bundled = c.copies.filter((x) => inBundle(x, ix.pluginSize));
+      if (bundled.length) plugins.add(bestCopy(bundled).pluginId!);
     }
     return {
       section: 'overview',
@@ -323,11 +356,36 @@ export function browse(store: Store, q: BrowseQuery, now = Date.now()): BrowseOv
       total: cards.length,
     };
   }
-  let picked = cards.filter((c) => matches(q, c.rep, since, ix.pluginSize));
+  const keep = (e: Entry) => matches(q, e, ix.pluginSize);
+  // each copy is asked, as a search's facets ask before copies merge: a card some of whose copies match is shown
+  // through the best of those. `cards` is the cached list: narrowed cards are new objects in a new array.
+  let picked: Card[] = [];
+  let narrowed = false;
+  for (const c of cards) {
+    // "new" stays the card's own property: a new copy of a skill already known is not a new skill
+    if (q.section === 'new' && !isNew(c.rep)) continue;
+    if (c.copies.length === 1) {
+      if (keep(c.rep)) picked.push(c);
+      continue;
+    }
+    const m = c.copies.filter(keep);
+    if (m.length === c.copies.length) picked.push(c);
+    else if (m.length) {
+      picked.push(toCard(c.key, m));
+      narrowed = true;
+    }
+  }
+  // a narrowed card's downloads are those of its matching copies: its place may have changed
+  if (narrowed) picked.sort(byCard);
+  // before the one-per-plugin cut: a SKILL.md this list shows (through any copy) is not counted as hidden
+  const shownHere = new Set(picked.map((c) => c.key));
+  /** plugins list: the plugins that have their card (null in every other list) */
+  let shownPlugins: Set<string> | null = null;
   if (q.section === 'plugins') {
     // one card per plugin: its most popular skill stands for the bundle (the card says how many skills come along)
     const seen = new Set<string>();
     picked = picked.filter((c) => !seen.has(c.rep.pluginId!) && (seen.add(c.rep.pluginId!), true));
+    shownPlugins = seen;
   }
   const page = Math.max(1, Math.floor(q.page ?? 1));
   const slice = picked.slice((page - 1) * BROWSE_PAGE_SIZE, page * BROWSE_PAGE_SIZE);
@@ -350,7 +408,22 @@ export function browse(store: Store, q: BrowseQuery, now = Date.now()): BrowseOv
     });
     items.push(c.suspect ? { ...item, installsSuspect: c.suspect } : item);
   }
-  const count = (list: Entry[]) => list.filter((e) => matches(q, e, since, ix.pluginSize)).length;
+  // one per card this list would gain: a SKILL.md it does not show, and in the plugins list (one card per plugin) a
+  // plugin without a card, under the copy that would stand for that SKILL.md (as toCard picks it). "new" is asked of
+  // the card, so there a SKILL.md with any visible card is not counted: lifting the limit would not make that card new
+  const shownKeys = q.section === 'new' ? new Set(cards.map((c) => c.key)) : shownHere;
+  const count = (list: Keyed[]) => {
+    const reps = new Map<string, Entry>();
+    for (const x of list) {
+      if (!keep(x.e) || (q.section === 'new' && !isNew(x.e)) || shownKeys.has(x.k)) continue;
+      const rep = reps.get(x.k);
+      if (!rep || repBefore(x.e, rep) < 0) reps.set(x.k, x.e);
+    }
+    if (!shownPlugins) return reps.size;
+    const plugins = new Set<string>();
+    for (const rep of reps.values()) if (!shownPlugins.has(rep.pluginId!)) plugins.add(rep.pluginId!);
+    return plugins.size;
+  };
   const hiddenByPrefs = hidden.prefs.length ? count(hidden.prefs) : 0;
   return {
     section: q.section,

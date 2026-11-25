@@ -10,14 +10,19 @@ const MIN_CHARS = 2;
 const DEBOUNCE_MS = 120;
 
 const KIND_LABEL: Record<Suggestion['kind'], string> = { skill: t('스킬'), plugin: t('플러그인'), repo: t('저장소'), owner: t('만든 곳') };
+/** No suggestions: one array, so dropping a list that is already empty draws nothing. */
+const NONE: Suggestion[] = [];
 
 /**
  * The search box with name suggestions (F16): skill names, plugins, `owner/repo` and owners from the local index,
  * as the ARIA 1.2 combobox pattern (written out rather than shadcn's Combobox: Enter without a highlighted item
  * must still submit the form, ↓ without a list still moves to the first result card, and Korean input must not be
- * touched mid-composition). ↓/↑ move, Enter picks, Esc closes. While a Hangul syllable is being composed the list
- * stays as it is; it is asked again when the composition ends. Typing never changes the query by itself: only a
- * pick does (user decision E).
+ * touched mid-composition). ↓/↑ move, Enter picks, Esc closes. ↓ brings back only a list closed with Esc; a search,
+ * a pick or leaving the box drops the list, so ↓ then goes to the first result card (D#be06). While a Hangul
+ * syllable is being composed the list stays as it is; it is asked again when the composition ends. Typing never
+ * changes the query by itself: only a pick does (user decision E). The pointer only highlights (CSS) and picks on a
+ * click; Enter picks only what the arrow keys highlighted, so a pointer resting where the list opens never turns
+ * Enter into a pick.
  */
 export function SuggestInput({
   value,
@@ -38,7 +43,7 @@ export function SuggestInput({
   ariaLabel: string;
 }) {
   const listId = useId();
-  const [items, setItems] = useState<Suggestion[]>([]);
+  const [items, setItems] = useState<Suggestion[]>(NONE);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(-1);
   const composing = useRef(false);
@@ -50,16 +55,21 @@ export function SuggestInput({
     setOpen(false);
     setActive(-1);
   };
+  /**
+   * The list goes with its items and any answer still on its way: after a search, a pick or leaving the box, ↓
+   * reaches the results instead of bringing back the suggestions for what was typed before.
+   */
+  const dismiss = () => {
+    asked.current++;
+    clearTimeout(timer.current);
+    setItems(NONE);
+    close();
+  };
   /** Asks for what is typed now; a slower earlier answer never replaces a later one. */
   const ask = (text: string) => {
     clearTimeout(timer.current);
     const q = text.trim();
-    if (q.length < MIN_CHARS) {
-      asked.current++;
-      setItems([]);
-      close();
-      return;
-    }
+    if (q.length < MIN_CHARS) return dismiss();
     timer.current = setTimeout(() => {
       const n = ++asked.current;
       apiGet<{ items: Suggestion[] }>('/suggest', { q })
@@ -75,9 +85,7 @@ export function SuggestInput({
     }, DEBOUNCE_MS);
   };
   const pick = (s: Suggestion) => {
-    asked.current++;
-    clearTimeout(timer.current);
-    close();
+    dismiss();
     onPick(s);
   };
 
@@ -108,9 +116,7 @@ export function SuggestInput({
     }
     if (e.key === 'Enter' || e.key === 'Tab') {
       // a search of what is typed (the form submits): the list goes, and an answer still on its way is dropped
-      asked.current++;
-      clearTimeout(timer.current);
-      close();
+      dismiss();
     }
     onKeyDown(e);
   };
@@ -138,7 +144,8 @@ export function SuggestInput({
           ask(e.currentTarget.value);
         }}
         onKeyDown={keyDown}
-        onBlur={close}
+        // a click on the 검색 button or a chip leaves the box first: the list of the earlier text goes too
+        onBlur={dismiss}
         placeholder={placeholder}
         maxLength={300}
         aria-label={ariaLabel}
@@ -156,7 +163,6 @@ export function SuggestInput({
             className={i === active ? 'active' : undefined}
             // mousedown would blur the box (and close the list) before the click lands
             onMouseDown={(e) => e.preventDefault()}
-            onMouseEnter={() => setActive(i)}
             onClick={() => pick(s)}
           >
             <span className="suggest-kind">{KIND_LABEL[s.kind]}</span>

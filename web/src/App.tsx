@@ -48,6 +48,14 @@ function fromQuery(): OpenedFrom | undefined {
   return { sid, pos: Number(q.get('pos')) || 0, page: Number(q.get('page')) || 0, provisional: q.get('prov') === '1' };
 }
 
+/** The map without `id` (the same map when it has none, so nothing redraws). */
+function without<V>(m: Map<string, V>, id: string): Map<string, V> {
+  if (!m.has(id)) return m;
+  const next = new Map(m);
+  next.delete(id);
+  return next;
+}
+
 const BACK_LABEL: Partial<Record<Path, string>> = { '/': t('검색 결과로'), '/recommend': t('README 추천으로'), '/installed': t('설치됨으로'), '/marketplaces': t('마켓플레이스로'), '/settings': t('설정으로'), '/favorites': t('즐겨찾기로') };
 
 export function App() {
@@ -130,6 +138,19 @@ export function App() {
         return next;
       });
       go('/skill', item.id, project);
+    },
+    [go],
+  );
+  /**
+   * A skill opened by its id alone (a repo card's skill, one in the same plugin, a similar one, an installed one): no
+   * result of the current search stands behind it, so what an earlier openSkill kept for it (that search's score, its
+   * place in that search for the log) is dropped. The focus target back on the results is the caller's to set.
+   */
+  const openById = useCallback(
+    (id: string, project?: string | null) => {
+      setOpened((m) => without(m, id));
+      setOpenedFrom((m) => without(m, id));
+      go('/skill', id, project);
     },
     [go],
   );
@@ -230,7 +251,15 @@ export function App() {
       <main id="main" tabIndex={-1}>
         {/* Search stays mounted so results survive opening a skill or visiting other pages. */}
         <div hidden={route.path !== '/'}>
-          <SearchPage onOpen={openSkill} onQuery={setLastQuery} />
+          <SearchPage
+            onOpen={openSkill}
+            onOpenId={(id) => {
+              // back on the results, the focus must not jump to a card opened earlier (this skill has no card there)
+              lastOpened.current = id;
+              openById(id);
+            }}
+            onQuery={setLastQuery}
+          />
         </div>
         <div hidden={route.path !== '/recommend'}>
           <RecommendPage onOpen={openSkill} />
@@ -244,14 +273,14 @@ export function App() {
             from={openedFrom.get(route.skillId)}
             projectPath={route.project}
             backLabel={BACK_LABEL[listPath] ?? t('뒤로')}
-            onOpenSkill={(sid) => go('/skill', sid, route.project)}
+            onOpenSkill={(sid) => openById(sid, route.project)}
             onBack={() => (window.history.length > 1 ? window.history.back() : go(listPath))}
           />
         )}
-        {route.path === '/installed' && <InstalledPage onOpenSkill={(id, project) => go('/skill', id, project)} />}
+        {route.path === '/installed' && <InstalledPage onOpenSkill={(id, project) => openById(id, project)} />}
         {route.path === '/marketplaces' && <MarketplacesPage />}
         {route.path === '/settings' && <SettingsPage />}
-        {route.path === '/favorites' && <FavoritesPage onOpen={openSkill} onOpenId={(id) => go('/skill', id)} />}
+        {route.path === '/favorites' && <FavoritesPage onOpen={openSkill} onOpenId={(id) => openById(id)} />}
       </main>
     </div>
   );

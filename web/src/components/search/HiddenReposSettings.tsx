@@ -32,7 +32,8 @@ export function HiddenReposSettings() {
     }
   };
   const add = () => {
-    const key = name.trim().replace(/^https:\/\/github\.com\//i, '').replace(/\/+$/, '');
+    // a pasted clone address ("…/o/r.git") is the repo o/r: GitHub allows no repo name ending in .git
+    const key = name.trim().replace(/^https:\/\/github\.com\//i, '').replace(/\/+$/, '').replace(/\.git$/i, '');
     const kind = REPO.test(key) && !key.includes('..') ? 'repo' : OWNER.test(key) ? 'owner' : null;
     if (!kind) return setMsg(t('owner/repo나 제작자 이름을 넣으세요 (예: someone/skills, someone).'));
     void run(async () => {

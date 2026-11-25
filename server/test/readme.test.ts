@@ -6,7 +6,7 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { TreeIndex } from '../src/discovery/tree.ts';
 import { buildSkillRow } from '../src/indexer.ts';
-import { extractReadme, findReadme, matchSkills, processTerm, recommendForProject, termWeights, tokenize, type RecommendResult } from '../src/recommend/readme.ts';
+import { extractReadme, findReadme, manifestAsReadme, matchSkills, processTerm, recommendForProject, termWeights, tokenize, type RecommendResult } from '../src/recommend/readme.ts';
 import { DEFAULT_SETTINGS } from '../src/settings.ts';
 import { rawRequest, startTestServer, type TestServer } from './helpers.ts';
 
@@ -162,6 +162,11 @@ describe('README 기반 스킬 추천', () => {
     }
   });
 
+  it('1MB 안의 긴 목록 하나도 500 없이 읽는다 (점검 R1-8)', () => {
+    // push(...items) overflowed the argument limit at ~130k items under Node (not Bun): `npm run test:node` catches it
+    assert.equal(extractReadme('- ab\n'.repeat(200_000), 'x').body.length, 200_000);
+  });
+
   it('제목 끝 #, 닫히지 않은 주석, 대문자 약어 분리는 예전과 같다', () => {
     const info = extractReadme('# Setup ##\n\n## C#\n\n<!-- note -->Intro paragraph that is long enough here.\n\n<!-- an open comment, long enough to count\n', 'x');
     assert.equal(info.title, 'Setup');
@@ -240,14 +245,27 @@ describe('README 기반 스킬 추천', () => {
   });
 
   it('API: 200 추천, 400 상대 경로, 404 README 없음', async () => {
-    const post = (projectPath: string) =>
+    const send = (body: unknown) =>
       rawRequest({
         port: srv.port,
         method: 'POST',
         path: '/api/readme-skills',
         headers: { 'Content-Type': 'application/json', 'X-Skill-Finder': '1', Origin: `http://127.0.0.1:${srv.port}` },
-        body: JSON.stringify({ projectPath }),
+        body: JSON.stringify(body),
       });
+    const post = (projectPath: string) => send({ projectPath });
+    const code = async (body: unknown) => {
+      const r = await send(body);
+      assert.equal(r.status, 400);
+      return JSON.parse(r.body).code as string;
+    };
+    // too many or too long words say so, not "enter the folder path" (R1-5); a bad path still wins
+    const words21 = Array.from({ length: 21 }, (_, i) => `word${i}`);
+    assert.equal(await code({ projectPath: project('pdf-reader'), extra: words21 }), 'INVALID_WORDS');
+    assert.equal(await code({ projectPath: project('pdf-reader'), extra: ['a'.repeat(61)] }), 'INVALID_WORDS');
+    assert.equal(await code({ extra: ['pdf'] }), 'INVALID_PATH');
+    assert.equal(await code({ extra: words21 }), 'INVALID_PATH');
+    assert.equal(await code([]), 'INVALID_PATH', '객체가 아닌 본문');
     const ok = await post(project('pdf-reader'));
     assert.equal(ok.status, 200);
     const body = JSON.parse(ok.body) as RecommendResult;
@@ -273,6 +291,24 @@ describe('README 추천 단어 조절·README 없는 프로젝트 (전체 점검
     assert.ok(!addedOff.keywords.some((k) => k.term === 'spreadsheet'), '더한 단어도 끄면 빠짐');
   });
 
+  it('하이픈 단어는 README처럼 나눠 넣고, 쓸 수 없는 단어는 그렇다고 돌려준다 (점검 R1-4)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sf-extra-'));
+    try {
+      const rec = (o: { extra?: string[]; exclude?: string[] }) => recommendForProject(srv.ctx.store, dir, DEFAULT_SETTINGS.weights, o);
+      const hy = rec({ extra: ['pdf-tables'] });
+      const two = rec({ extra: ['pdf', 'tables'] });
+      assert.equal(hy.skills[0]?.item.name, 'pdf-tools');
+      assert.equal(hy.skills[0]?.item.name, two.skills[0]?.item.name);
+      assert.deepEqual(hy.keywords.map((k) => k.term).sort(), ['pdf', 'tables']);
+      assert.equal(hy.ignoredExtra, undefined);
+      assert.deepEqual(rec({ extra: ['pdf-tables', 'pdf'], exclude: ['pdf-tables'] }).keywords.map((k) => k.term), ['pdf'], '끈 하이픈 단어는 통째로 빠짐');
+      assert.deepEqual(rec({ extra: ['pdf', 'Install', 'x-y'] }).ignoredExtra, ['install', 'x-y']);
+      assert.equal(rec({ extra: ['pdf', 'install'], exclude: ['install'] }).ignoredExtra, undefined, '끈 단어는 다시 알리지 않음');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('README가 없으면 package.json의 설명·키워드로 추천한다', () => {
     const dir = mkdtempSync(join(tmpdir(), 'sf-manifest-'));
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'pdf-lab', description: 'Extract tables and text from PDF files.', keywords: ['pdf', 'tables'] }));
@@ -294,6 +330,52 @@ describe('README 추천 단어 조절·README 없는 프로젝트 (전체 점검
     assert.equal(typed.readmePath, '');
     assert.equal(typed.skills[0]?.item.name, 'pdf-tools');
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('BOM이 붙은 package.json·pyproject.toml도 읽는다 (점검 R1-6)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sf-bom-'));
+    try {
+      writeFileSync(join(dir, 'package.json'), '\uFEFF' + JSON.stringify({ name: 'pdf-lab', description: 'Extract tables and text from PDF files.', dependencies: { react: '19', next: '15' } }));
+      const r = recommendForProject(srv.ctx.store, dir, DEFAULT_SETTINGS.weights);
+      assert.equal(r.readmePath, join(dir, 'package.json'));
+      assert.equal(r.summary.title, 'pdf-lab');
+      const tags = r.stack.map((s) => s.tag);
+      assert.ok(tags.includes('React') && tags.includes('Next.js'), tags.join(','));
+      rmSync(join(dir, 'package.json'));
+      writeFileSync(join(dir, 'pyproject.toml'), '\uFEFFname = "sheets"\ndescription = "Spreadsheet reports"\n');
+      assert.equal(recommendForProject(srv.ctx.store, dir, DEFAULT_SETTINGS.weights).summary.title, 'sheets');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('TOML: 여러 줄 keywords 배열을 읽고, 악성 파일도 바로 끝난다 (점검 R1-7)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sf-toml-'));
+    try {
+      const file = join(dir, 'pyproject.toml');
+      writeFileSync(file, '[project]\nname = "sheets"\nkeywords = [\n  "excel",\n  "spreadsheet",\n]\n');
+      assert.match(manifestAsReadme(dir)!.md, /## Features\n- excel\n- spreadsheet$/);
+      rmSync(file);
+      writeFileSync(join(dir, 'Cargo.toml'), '[package]\nname = "grid"\ndescription = "Tables"\nkeywords = [\n  "csv",\n  "table"\n]\n');
+      assert.match(manifestAsReadme(dir)!.md, /^# grid\n\nTables\n\n## Features\n- csv\n- table$/);
+      rmSync(join(dir, 'Cargo.toml'));
+      const N = 1000 * 1000 - 64; // under maxReadmeBytes, so the file is really read
+      for (const [label, text, read] of [
+        ['blank lines', '[project]\n' + '\n'.repeat(N) + 'description = "x"\n', true],
+        ['unclosed arrays', 'keywords = [\n'.repeat(Math.floor(N / 13)), false],
+        ['spaces', ' '.repeat(N) + 'x', false],
+        ['open string', 'description = "' + 'a'.repeat(N), false],
+      ] as const) {
+        writeFileSync(file, text);
+        const t = performance.now();
+        const m = manifestAsReadme(dir);
+        const ms = performance.now() - t;
+        assert.ok(ms < 1000, `${label}: ${ms.toFixed(0)}ms`);
+        assert.equal(m != null, read, label);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

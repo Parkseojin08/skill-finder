@@ -89,6 +89,37 @@ describe('F15 lintSkillFolder', () => {
     assert.deepEqual(none.problems.map((p) => p.code), ['skillMdMissing']);
   });
 
+  it('CRLF로 저장한 SKILL.md도 줄 번호와 근거 줄이 LF 사본과 같다', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'sf-lint-crlf-'));
+    const text = md('crlf', 'Shows the branch.', 'Intro.\nBranch: !`git branch --show-current`\n\n```bash\necho Zm9v | base64 -d | python3 -\n```', 'allowed-tools: Bash\n');
+    const lf = await lintSkillFolder(skillDir(root, 'lf/crlf', { 'SKILL.md': text }));
+    const crlf = await lintSkillFolder(skillDir(root, 'cr/crlf', { 'SKILL.md': text.replace(/\n/g, '\r\n') }));
+    const inj = crlf.problems.find((p) => p.code === 'shellInjection')!;
+    assert.deepEqual([inj.file, inj.line], ['SKILL.md', 7]);
+    const where = crlf.risk.evidence.shellInjection!.items[0];
+    assert.equal(where.line, 7);
+    assert.ok(where.excerpt.includes('!`git branch'), where.excerpt);
+    assert.deepEqual(crlf.risk.flags, lf.risk.flags);
+    assert.ok(crlf.risk.flags.includes('obfuscatedExec'), '줄 끝의 \\r 앞 `| python3 -`');
+    assert.deepEqual(crlf.risk.evidence, lf.risk.evidence);
+    assert.deepEqual(
+      crlf.problems.map((p) => [p.code, p.line ?? null]),
+      lf.problems.map((p) => [p.code, p.line ?? null]),
+    );
+  });
+
+  it('파일 이름의 제어 문자는 결과에 싣지 않는다 (CLI 출력을 고쳐 쓰지 못하게)', { skip: process.platform === 'win32' && 'Windows의 파일 이름에는 제어 문자를 쓸 수 없음' }, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'sf-lint-esc-'));
+    const evil = 'scripts/x\x1b[2J\x1b[H\nfake.sh';
+    const dir = skillDir(root, 'esc', { 'SKILL.md': md('esc', 'Has a script with an odd name.'), [evil]: 'echo x >> ~/.bashrc\n' });
+    const r = await lintSkillFolder(dir);
+    assert.ok(r.risk.flags.includes('persistence') && r.risk.flags.includes('scripts'), '파일은 그 이름으로 읽는다');
+    const control = /[\x00-\x1f\x7f]/;
+    const shown = [...r.problems.map((p) => p.file ?? ''), ...r.files.findings.flatMap((f) => [f.path, ...f.evidence.map((e) => e.path)]), ...Object.values(r.risk.evidence).flatMap((e) => e.items.flatMap((it) => [it.path, it.excerpt]))];
+    assert.ok(shown.some((s) => s.includes('fake.sh')));
+    for (const s of shown) assert.ok(!control.test(s), JSON.stringify(s));
+  });
+
   it('색인의 비슷한 스킬 5개 (위험 높음·같은 글은 뺌)', () => {
     const ctx = ctxOf();
     const index = (repo: string, name: string, desc: string, body = 'Body.') =>

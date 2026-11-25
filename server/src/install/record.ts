@@ -7,6 +7,7 @@ import type { Indexer, PluginRunConfig } from '../indexer.ts';
 import type { GitHub } from '../sources/github.ts';
 import type { InstallPlan } from './plan.ts';
 import { needsTick, scanSkillFiles, type FileScan } from './scan.ts';
+import { isCommitSha } from './validate.ts';
 
 /**
  * What the install brings besides SKILL.md (project review F1): a skill folder's other text files checked at the
@@ -16,6 +17,12 @@ import { needsTick, scanSkillFiles, type FileScan } from './scan.ts';
 export async function runInstallScan(ctx: { store: Store; github: GitHub; indexer: Indexer }, skill: SkillRow, plan: InstallPlan): Promise<Exclude<InstallScanResult, { kind: 'failed' }>> {
   if (plan.method === 'skills-cli' && skill.repo && skill.ref && skill.dir_path != null) return { kind: 'files', pinned: !!plan.pinnedRef, scan: await scanSkillFiles(ctx.github, skill) };
   if (plan.method === 'plugin' && plan.pluginId && ctx.store.getPlugin(plan.pluginId)?.repo) return { kind: 'plugin', pluginId: plan.pluginId, config: await ctx.indexer.pluginRunConfig(plan.pluginId) };
+  // a plugin of the repo's own marketplace (R3-2), branched as recheckInstall does: what it runs at the commit its
+  // skills were checked at, which the recheck holds the install to (it stops when this skill's row is not at the head)
+  if (plan.method === 'plugin' && plan.pluginId && !ctx.store.getPlugin(plan.pluginId) && plan.marketplace && plan.pluginName) {
+    if (!isCommitSha(skill.ref)) throw new Error('검사한 커밋을 알 수 없습니다');
+    return { kind: 'plugin', pluginId: plan.pluginId, config: await ctx.indexer.repoPluginRunConfig(plan.marketplace.repo, skill.ref, plan.marketplace.name, plan.pluginName) };
+  }
   return { kind: 'none', reason: plan.method === 'plugin' ? '색인한 마켓플레이스에 없는 플러그인이라 실행 설정을 읽지 못했습니다' : '앱에서 설치하지 않는 스킬입니다' };
 }
 

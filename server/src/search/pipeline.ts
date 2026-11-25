@@ -13,7 +13,7 @@ import { pool, Semaphore, sleep, withTimeout } from '../util/limiter.ts';
 import { ownerFilter } from '../prefs/ownerPrefs.ts';
 import { countFacets, facetValuesOf, matchFacetValues, mayMatchPending, normalizeFacets, type FacetCounts, type FacetValues, type SearchFacets } from './facets.ts';
 import { indexGeneration } from './indexGeneration.ts';
-import { installsSuspect, type InstallsSuspect } from './installsSuspect.ts';
+import { installsSuspect, mayBeSuspect, type InstallsSuspect } from './installsSuspect.ts';
 import { koreanSuggestion } from './koreanTerms.ts';
 import { queryAliases, type AliasUse } from './queryAliases.ts';
 import { spellingSuggestion, type SpellingSuggestion } from './spelling.ts';
@@ -362,6 +362,12 @@ export async function runSearch(
   const timings = { collect: 0, enrich: 0, local: 0, skillssh: 0, github: 0, repos: 0, stars: 0 };
   /** Repos whose final star check missed the deadline (their stored count was used). */
   let starsLate = 0;
+  /**
+   * A source that should have answered and did not (failed, timed out, skipped offline), or the same-name repo
+   * search failed or its repo was still being read at 8s: its hits come with a later search, so this one is cached
+   * for PARTIAL_CACHE_MS. A source turned off, or GitHub without a token, is not missing (the cache key holds both).
+   */
+  let sourceMissing = false;
   /** Slowest candidate resolutions, for the log line. */
   const slow: Array<{ what: string; ms: number; outcome: Outcome }> = [];
 
@@ -396,20 +402,19 @@ export async function runSearch(
    * index's porter stemming joins words that are not the same ("localization" and "local").
    */
   const noQueryWord = (c: Candidate, m: LexicalMatch) => m.any === 0 && latinQuery && !c.viaName;
-  /** The same download count rule everywhere (F18): a suspected count becomes unknown for sorting. */
+  /**
+   * The same download count rule everywhere (F18): a suspected count becomes unknown for sorting. A candidate no
+   * source gave a count to has its stored one (up to 30 days old, U4). Never mutates `c`; returns it when nothing
+   * changes.
+   */
   const withSuspicion = (c: Candidate): Candidate => {
     const s = c.skill;
-    if (!s || c.installs == null) return c;
-    const suspect = installsSuspect(store, {
-      repo: s.repo,
-      name: s.name,
-      nameDesc: s.name_desc_sha256,
-      origin: s.origin,
-      installs: c.installs,
-      stars: s.repo ? (store.getRepo(s.repo)?.stars ?? null) : null,
-      exempt: starsExempt(c),
-    });
-    return suspect ? { ...c, installs: null, suspect } : c;
+    const installs = c.installs ?? (s ? freshInstalls(s) : null);
+    if (!s || installs == null) return c;
+    const input = { repo: s.repo, name: s.name, nameDesc: s.name_desc_sha256, origin: s.origin, installs };
+    // a count no rule judges (most are under 1,000) needs neither the trust tier nor the repo's star count
+    const suspect = mayBeSuspect(input) && !starsExempt(c) ? installsSuspect(store, { ...input, stars: store.getRepo(input.repo)?.stars ?? null }) : null;
+    return suspect ? { ...c, installs: null, suspect } : installs === c.installs ? c : { ...c, installs };
   };
 
   // 1. collect
@@ -417,9 +422,18 @@ export async function runSearch(
   const match = ftsQuery([query]);
   const allMatch = ftsAllQuery([query]);
   const cands = new Map<string, Candidate>();
+  /**
+   * Bumped by each change the early cards read, so emitCandidates skips a pass that would send the same cards: an
+   * indexed candidate added or changed (every change to a cands entry follows its upsert in the same synchronous
+   * block; a change made any other way must bump this too, and an upsert that would change nothing is skipped; a
+   * candidate not read yet is never shown) and a stored star count replaced by a lookup.
+   */
+  let cardsVersion = 0;
+  let cardsSent = -1;
   const upsert = (k: string, init: () => Candidate): Candidate => {
     let c = cands.get(k);
     if (!c) cands.set(k, (c = init()));
+    if (c.skill) cardsVersion++;
     return c;
   };
   const blank = (k: string, skill: SkillRow | null, pending: Pending | null = null): Candidate => ({
@@ -457,7 +471,7 @@ export async function runSearch(
     const st = repo ? storedStarsOf(repo) : null;
     return st != null && st < minStars * share;
   };
-  /** Candidates left out for stars before buildResults; they count as hidden low-star results. */
+  /** Candidates left out for stars before buildResults; they count as hidden low-star results unless over the risk limit. */
   const droppedForStars = new Set<Candidate>();
   const dropForStars = (c: Candidate): boolean => {
     if (!belowMinStars(c, STAR_PREFILTER_SHARE)) return false;
@@ -549,7 +563,10 @@ export async function runSearch(
     if (repo && storedStarsOf(repo) == null) {
       const meta = await withTimeout(github.getRepoMeta(repo), Math.max(0, deadline - Date.now()), 'timeout').catch(() => null);
       // other candidates from this repo are then decided in startLookup without waiting for a slot
-      if (meta?.stars != null) storedStars.set(repo.toLowerCase(), meta.stars);
+      if (meta?.stars != null) {
+        storedStars.set(repo.toLowerCase(), meta.stars);
+        cardsVersion++;
+      }
       if (meta?.stars != null && meta.stars < minStars) {
         droppedForStars.add(c);
         return 'lowstars';
@@ -615,9 +632,13 @@ export async function runSearch(
   const addRepoNameSkills = (): Candidate[] => {
     if (!word) return [];
     return store.findSkillsByRepoName(word).map((s) => {
-      const c = upsert(s.id, () => blank(s.id, s));
       const plugin = lookup.plugin(s.plugin_id);
       const source = plugin ? marketplaceSource(s, plugin) : githubSource(s);
+      const known = cands.get(s.id);
+      // already holds what this call writes (the local search's call marked it; collectRepos calls again when it
+      // ends): no upsert, so no cardsVersion bump and no early-cards pass that sends the same cards again
+      if (known?.viaName && known.pos.marketplace === 1 && (!source || mergeSources(known.sources, [source]).length === known.sources.length)) return known;
+      const c = upsert(s.id, () => blank(s.id, s));
       if (source) c.sources = mergeSources(c.sources, [source]);
       c.pos.marketplace = 1;
       c.viaName = true;
@@ -633,7 +654,8 @@ export async function runSearch(
       const hits = await withTimeout(github.searchRepos(`${word} in:name stars:>=${Math.max(1, minStars)}`, 30, { maxWaitMs: 4000 }), 6000, 'timeout');
       for (const r of hits) if (r.repo.split('/')[1]?.toLowerCase() === word) repoInfo.set(r.repo, r);
     } catch {
-      // GitHub search unavailable: repos already in the local index still count
+      // GitHub search unavailable: repos already in the local index still count (and the search is cached briefly)
+      sourceMissing = true;
     }
     await localGate;
     for (const s of store.findSkillsByRepoName(word)) {
@@ -652,12 +674,17 @@ export async function runSearch(
     // Found on GitHub but never indexed: read its skills now (a slow repo keeps indexing in the background).
     // One read that found no skills is remembered for a day like a missing lookup (perf debate 1-2).
     const noSkillKey = (r: string) => `noskill:v1:${r.toLowerCase()}`;
-    const unindexed = [...repoInfo.keys()].slice(0, 3).filter((r) => store.findSkillsByRepo(r).length === 0 && !knownMissing(noSkillKey(r), r));
+    const unindexed = [...repoInfo.keys()].slice(0, 3).filter((r) => !store.hasSkillsInRepo(r) && !knownMissing(noSkillKey(r), r));
     await Promise.all(
       unindexed.map((r) => {
         const job = indexer.indexRepo(r);
         job.then((res) => (res.skills === 0 && !res.unchanged ? store.putCached(noSkillKey(r), 1) : undefined)).catch(() => {});
-        return withTimeout(job, 8000, 'timeout').catch(() => 0);
+        // still being read at 8s: its skills come with a later search (a timeout only, or a repo that fails every
+        // time would be read again each minute)
+        return withTimeout(job, 8000, 'timeout').catch((err) => {
+          if ((err as Error)?.message === 'timeout') sourceMissing = true;
+          return 0;
+        });
       }),
     );
     addLateIndexed(addRepoNameSkills());
@@ -711,6 +738,7 @@ export async function runSearch(
     if (!sources.has('skillssh')) return null;
     // offline (the scheduler saw the network fail): the local index only, without waiting for timeouts (P10)
     if (isOffline()) {
+      sourceMissing = true;
       warn('skillssh', '오프라인 · 로컬 색인만', 'note');
       return null;
     }
@@ -724,11 +752,20 @@ export async function runSearch(
       return { state: shortErr(err) === 'timeout' ? 'timeout' : 'failed', count: 0 };
     }
     await localGate;
+    // A repo's rows are read once for all its hits. The loop is synchronous, so they cannot change between hits;
+    // a big repo (hundreds of indexed skills) was read again, every column, for each of its hits.
+    const repoRows = new Map<string, SkillRow[]>();
+    const rowsOf = (repo: string): SkillRow[] => {
+      const k = repo.toLowerCase(); // = NOCASE: classifySkillsShSource passes ASCII owner/repo only (OWNER_REPO_RE)
+      let rows = repoRows.get(k);
+      if (!rows) repoRows.set(k, (rows = store.findSkillsByRepo(repo)));
+      return rows;
+    };
     const touched: Candidate[] = [];
     hits.forEach((hit, i) => {
       const src = classifySkillsShSource(hit.source);
       if (!src) return;
-      const local = src.kind === 'github' ? matchLocal(store.findSkillsByRepo(src.repo), hit) : null;
+      const local = src.kind === 'github' ? matchLocal(rowsOf(src.repo), hit) : null;
       const k = local ? local.id : `ss:${hit.source.toLowerCase()}:${normalizeSkillName(hit.name)}`;
       const c = upsert(k, () => blank(k, local, local ? null : { type: 'skillssh', hit }));
       c.sources = mergeSources(c.sources, [{ kind: 'skillssh', label: 'skills.sh', url: `https://skills.sh/${hit.id.split('/').map(encodeURIComponent).join('/')}` }]);
@@ -749,7 +786,10 @@ export async function runSearch(
       warn('github', 'GitHub 토큰이 없어 GitHub 코드 검색을 건너뜁니다 (설정에서 토큰을 넣으면 사용됩니다)', 'note');
       return null;
     }
-    if (isOffline()) return null;
+    if (isOffline()) {
+      sourceMissing = true;
+      return null;
+    }
     try {
       // past ~8s of queue (the 10/min limit) it gives up at once instead of taking a slot the next search needs
       const items = await withTimeout(github.searchSkillFiles(queryKeywords(query), 50, { maxWaitMs: 8000 }), 10_000, 'timeout');
@@ -785,6 +825,7 @@ export async function runSearch(
         return { state: 'failed', count: 0 };
       })
       .then((r) => {
+        if (r && r.state !== 'done') sourceMissing = true;
         timings[name] = Date.now() - t;
         emit(r ? { type: 'source', source: name, state: r.state, count: r.count, ms: timings[name] } : { type: 'source', source: name, state: 'skipped' });
       });
@@ -795,6 +836,8 @@ export async function runSearch(
   // They carry the stored installs and stars and go through the same copy merging, so the page sorts them the
   // way it will sort the results (without them it ordered by rank alone, and the final list reshuffled).
   const emitCandidates = () => {
+    if (cardsSent === cardsVersion) return; // nothing they read has changed since the last pass
+    cardsSent = cardsVersion;
     const shown = ranked().filter((c) => {
       if (!c.skill?.description || tooRisky(c.skill)) return false;
       if (owners.hidden(c.skill.repo) || !facetPass(c.skill)) return false;
@@ -804,7 +847,7 @@ export async function runSearch(
       return !belowMinStars(c, 1) && !noQueryWord(c, matchOf(c));
     });
     const items: ResultItem[] = [];
-    for (const c of dedupeByContent(shown.map((c) => withSuspicion({ ...c, installs: c.installs ?? freshInstalls(c.skill!) })), lookup)) {
+    for (const c of dedupeByContent(shown.map((c) => withSuspicion(c)), lookup)) {
       if (items.length >= MAX_RESULTS) break;
       const s = c.skill!;
       const st = s.repo ? storedStarsOf(s.repo) : null;
@@ -884,8 +927,9 @@ export async function runSearch(
   const results = await buildResults(late, true);
   emit(results);
   if (results.items.length > 0) {
-    // A late GitHub answer skipped the lookups of its unindexed hits past the first 30, so cache it briefly too.
-    const partial = outcomes.timeout + outcomes.error > 0 || !githubInTime || !skillsShInTime || starsLate > 0;
+    // A late GitHub answer skipped the lookups of its unindexed hits past the first 30, so cache it briefly too; so
+    // is a search a source did not answer at all (sourceMissing: failed, timed out, skipped offline).
+    const partial = sourceMissing || outcomes.timeout + outcomes.error > 0 || !githubInTime || !skillsShInTime || starsLate > 0;
     store.putCached(key, { warnings, results, cachedAt: Date.now(), ...(partial ? { ttlMs: PARTIAL_CACHE_MS } : {}) } satisfies CachedSearch);
   }
   const elapsedMs = Date.now() - t0;
@@ -894,7 +938,7 @@ export async function runSearch(
     .slice(0, 4)
     .map((s) => `${s.what} ${s.ms}ms${s.outcome === 'found' ? '' : ` (${s.outcome})`}`);
   console.log(
-    `[search] ${elapsedMs}ms ${JSON.stringify(timings)} lookups=${JSON.stringify(outcomes)} results=${results.items.length}${allDone ? '' : ' (interim sent)'}${githubInTime ? '' : ' (github late)'}${skillsShInTime ? '' : ' (skills.sh late)'}${starsLate ? ` (stars late ${starsLate})` : ''} q=${JSON.stringify(query)}` +
+    `[search] ${elapsedMs}ms ${JSON.stringify(timings)} lookups=${JSON.stringify(outcomes)} results=${results.items.length}${allDone ? '' : ' (interim sent)'}${githubInTime ? '' : ' (github late)'}${skillsShInTime ? '' : ' (skills.sh late)'}${sourceMissing ? ' (source missing)' : ''}${starsLate ? ` (stars late ${starsLate})` : ''} q=${JSON.stringify(query)}` +
       (slowest.length ? `\n  slowest: ${slowest.join(' | ')}` : '') +
       (errors.length ? `\n  errors: ${errors.slice(0, 3).join(' | ')}` : ''),
   );
@@ -902,25 +946,35 @@ export async function runSearch(
 
   /**
    * Candidates left out for stars before buildResults. A copy of a shown skill (same SKILL.md, e.g. a low-star
-   * fork) adds its installs to it, as dedupeByContent does for the others; the rest are counted once each as
-   * hidden low-star results (a skill reached from both skills.sh and GitHub code search counts once).
+   * fork) adds its installs to it (skills.sh's, else its stored ones, as buildResults counts them), as
+   * dedupeByContent does for the others; the rest are counted once each as hidden low-star results (a skill
+   * reached from both skills.sh and GitHub code search counts once). One over the risk limit does neither, as in
+   * buildResults. `seenIds`: the rows this pass scored; a row also left out here (a lookup resolved to it too)
+   * already has its downloads and its place in the counts. `countedMd`: the SKILL.mds the final star check already
+   * counted as hidden (same keys as here), not counted again.
    */
-  function foldDroppedForStars(shown: Candidate[]): number {
+  function foldDroppedForStars(shown: Candidate[], seenIds: ReadonlySet<string>, countedMd: ReadonlySet<string>): number {
     const byContent = new Map<string, Candidate>();
     for (const c of shown) if (c.skill?.skill_md_sha256) byContent.set(c.skill.skill_md_sha256, c);
     const hidden = new Set<string>();
     for (const c of droppedForStars) {
       const s = c.skill;
+      // over the risk limit: buildResults takes such rows out before copies merge and counts them under neither
+      // limit (lifting the star minimum would not show them, D#4de9); the same here, or the result hung on the age
+      // of the repo's star row. A candidate never read stays counted: nothing is known of it.
+      if (s && tooRisky(s)) continue;
+      const counted = !!s && seenIds.has(s.id);
       const copyOf = s?.skill_md_sha256 ? byContent.get(s.skill_md_sha256) : undefined;
       if (copyOf) {
         // a low-star copy with a suspected count (F18) adds nothing (it is what inflated the original before)
-        const own = withSuspicion(c).installs;
+        const own = counted ? null : withSuspicion(c).installs;
         if (own != null) copyOf.installs = (copyOf.installs ?? 0) + own;
         copyOf.sources = mergeSources(copyOf.sources, c.sources);
         continue;
       }
-      if (s && !s.description) continue;
-      hidden.add(s?.skill_md_sha256 ?? droppedKey(c));
+      if (counted || (s && !s.description)) continue;
+      const k = s?.skill_md_sha256 ?? droppedKey(c);
+      if (!countedMd.has(k)) hidden.add(k);
     }
     return hidden.size;
   }
@@ -932,8 +986,8 @@ export async function runSearch(
     const merged = store.transaction(() =>
       mergeById([...ready, ...resolved]).map((c) => {
         if (c.installs != null && c.skill) store.setSkillInstalls(c.skill.id, c.installs); // the latest count, even 0 (U4)
-        if (c.installs == null && c.skill) c.installs = freshInstalls(c.skill);
-        // before copies are merged, so a suspected count is not added to the copy shown (F18)
+        // with the stored count when no source gave one; before copies are merged, so a suspected count is not added
+        // to the copy shown (F18)
         return withSuspicion(c);
       }),
     );
@@ -978,12 +1032,18 @@ export async function runSearch(
     };
     let hiddenLowStars = 0;
     let hiddenUnknownStars = 0;
+    /**
+     * The SKILL.mds counted below (hash, else repo and name, as foldDroppedForStars keys them): a copy left out
+     * before the cut is the same hidden result.
+     */
+    const hiddenMd = new Set<string>();
     const finalists = deduped
       .filter((c) => {
         if (starsPass(c)) return true;
         if (c.skill!.description) {
           if (starsOf(c) == null) hiddenUnknownStars++;
           else hiddenLowStars++;
+          hiddenMd.add(c.skill!.skill_md_sha256 ?? droppedKey(c));
         }
         return false;
       })
@@ -992,7 +1052,7 @@ export async function runSearch(
     const hiddenHighRisk = new Set(
       risky.filter((c) => c.skill!.description && facetPass(c.skill!) && starsPass(c) && !noQueryWord(c, matchOf(c))).map((c) => c.skill!.skill_md_sha256 ?? c.skill!.id),
     ).size;
-    hiddenLowStars += foldDroppedForStars(finalists);
+    hiddenLowStars += foldDroppedForStars(finalists, new Set(droppedForStars.size ? merged.map((c) => c.skill!.id) : []), hiddenMd);
     const facetCounts = facets ? countFacets(countPool(), facets, t0) : undefined;
     /**
      * Every candidate the facets are counted over: what this search would show without them (hidden repos, risk,
@@ -1034,35 +1094,40 @@ export async function runSearch(
     ).size;
     const hiddenRepoNames = new Set([...hiddenRepoCards, ...backFromPrefs.map((c) => candidateRepo(c)?.toLowerCase()).filter((r): r is string => !!r)]);
 
+    // Checked again with the star count just fetched (the first check used the stored one), before the popularity
+    // scale is set: a count the cards call suspect is not its top either.
+    const checked = finalists.map((c): Candidate => {
+      const s = c.skill!;
+      const st = starsOf(c);
+      const fresh = !c.suspect && c.installs != null && st != null
+        ? installsSuspect(store, { repo: s.repo, name: s.name, nameDesc: s.name_desc_sha256, origin: s.origin, installs: c.installs, stars: st, exempt: starsExempt(c) })
+        : null;
+      return fresh ? { ...c, installs: null, suspect: fresh } : c;
+    });
     const bm = finalists.map((c) => c.bm25).filter((b): b is number => b != null);
     const best = bm.length ? Math.min(...bm) : 0;
     const worst = bm.length ? Math.max(...bm) : 0;
-    const maxInstalls = Math.max(0, ...finalists.map((c) => c.installs ?? 0));
+    const maxInstalls = Math.max(0, ...checked.map((c) => c.installs ?? 0));
     const maxStars = Math.max(0, ...finalists.map((c) => stars.get(c.skill!.repo?.toLowerCase() ?? '') ?? 0));
     let hiddenNoDescription = 0;
     let hiddenNoMatch = 0;
     const items: ResultItem[] = [];
     /** Results a query word matched only through an alias, by id. */
     const aliasOf = new Map<string, AliasUse[]>();
-    for (const found of finalists) {
-      const s = found.skill!;
+    for (const c of checked) {
+      const s = c.skill!;
       // Name-only hits (well-known sources without a description) can't be judged or read.
       if (!s.description) {
         hiddenNoDescription++;
         continue;
       }
-      const m = matchOf(found);
-      if (noQueryWord(found, m)) {
+      const m = matchOf(c);
+      if (noQueryWord(c, m)) {
         hiddenNoMatch++;
         continue;
       }
       if (m.aliased) aliasOf.set(s.id, m.aliased);
-      const st = s.repo ? (stars.get(s.repo.toLowerCase()) ?? null) : null;
-      // checked again with the star count just fetched (the first check used the stored one)
-      const fresh = !found.suspect && found.installs != null && st != null
-        ? installsSuspect(store, { repo: s.repo, name: s.name, nameDesc: s.name_desc_sha256, origin: s.origin, installs: found.installs, stars: st, exempt: starsExempt(found) })
-        : null;
-      const c = fresh ? { ...found, installs: null, suspect: fresh } : found;
+      const st = starsOf(c);
       const breakdown: Breakdown = {
         R: relevance(c, best, worst, m),
         P: popularity({ installs: c.installs, stars: st }, maxInstalls, maxStars),

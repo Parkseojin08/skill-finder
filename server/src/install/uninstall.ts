@@ -1,11 +1,13 @@
-import { existsSync, lstatSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { lstat, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { runClaude } from '../claude/cli.ts';
 import { SKILLS_CLI_PATH } from '../config.ts';
+import { pathKey } from '../util/paths.ts';
 import { run } from '../util/proc.ts';
-import { agentFolders, CLAUDE_CODE, type AgentId } from './agents.ts';
+import { agentFolders, CLAUDE_CODE, envValue, SHARED_SKILLS_DIR, type AgentId } from './agents.ts';
+import { skillFolderName } from './installed.ts';
 import type { QuarantineOutcome } from './quarantine.ts';
 import { lastJsonLine } from './run.ts';
 
@@ -20,10 +22,6 @@ export type UninstallResult = { ok: boolean; message: string; output: string; qu
  * removal (the confirm dialog said one would be kept); one not made for size or a link does not.
  */
 export type KeepBeforeRemove = (target: string) => Promise<QuarantineOutcome>;
-
-export function skillsRoot(scope: 'user' | 'project', projectPath: string | null): string {
-  return scope === 'user' ? join(homedir(), '.claude', 'skills') : join(projectPath!, '.claude', 'skills');
-}
 
 /**
  * The skill folder of `agent` in a scope and every agent that reads it (a project's `.agents/skills` is five
@@ -48,10 +46,31 @@ export async function uninstallPlugin(id: string, scope: 'user' | 'project' | 'l
 }
 
 /**
+ * Whether `skills remove` would delete nothing but `target` (R1-1). skills@1.7.6 (dist/cli.mjs 7781-8014,
+ * resolveSkillsToRemove and removeCommand) works on its own spelling of the name (sanitizeName, and through it the
+ * folder spelled so: removing 'my skill' took my-skill), deletes <each -a agent's folder>/<that> (with -g in the real
+ * home, Claude Code's under CLAUDE_CONFIG_DIR and OpenCode's under XDG_CONFIG_HOME), and then
+ * <root>/.agents/skills/<that> unless an agent it detects still has it: for a link, the folder the link leads to.
+ * To be checked again on a CLI upgrade.
+ */
+async function cliRemovesOnly(folder: string, target: string, scope: 'user' | 'project', root: string, home: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  if (folder !== skillFolderName(folder)) return false;
+  if (!(await lstat(target).catch(() => null))?.isDirectory()) return false; // a link (or nothing)
+  if (scope === 'user') {
+    if (pathKey(home) !== pathKey(homedir())) return false;
+    const moved = (value: string | undefined, standard: string) => !!value && !(isAbsolute(value) && pathKey(resolve(value)) === pathKey(standard));
+    if (moved(envValue(env, 'CLAUDE_CONFIG_DIR')?.trim(), join(home, '.claude')) || moved(envValue(env, 'XDG_CONFIG_HOME'), join(home, '.config'))) return false;
+  }
+  const shared = join(root, ...SHARED_SKILLS_DIR.split('/'), folder);
+  return pathKey(shared) === pathKey(target) || !(await lstat(shared).catch(() => null));
+}
+
+/**
  * Removes one skill folder directly under an agent's skill folder of agents.ts: ~/.claude/skills or
  * <project>/.claude/skills for Claude Code (the default), the other agents' as that table has them (F9 stage 2).
- * The skills CLI goes first (it also updates skills-lock.json); if the folder is still there
- * (e.g. it was copied in by hand) it is deleted after checking it is exactly one level below the skills root.
+ * The skills CLI goes first when it can remove nothing but this folder (R1-1); it also updates the lock file then.
+ * Otherwise, or if the folder is still there (e.g. it was copied in by hand), it is deleted directly, a link only as a
+ * link, after checking it is exactly one level below the skills root.
  */
 export async function uninstallSkill(
   folder: string,
@@ -77,20 +96,25 @@ export async function uninstallSkill(
     return { ok: false, message: '지우기 전에 되돌리기용 복사본을 만들지 못해 지우지 않았습니다', output: quarantine.error ?? '', quarantine };
   }
 
-  // every agent reading this folder: removing it is removing it for all of them
-  const cli = await run(process.execPath, [SKILLS_CLI_PATH, 'remove', folder, ...place.agents.flatMap((a) => ['-a', a]), '-y', ...(scope === 'user' ? ['-g'] : [])], {
-    cwd: scope === 'user' ? home : projectPath!,
-    env,
-    timeoutMs: 2 * 60_000,
-  }).catch((err) => ({ exitCode: -1, stdout: '', stderr: String(err), timedOut: false }));
-  let output = (cli.stdout + cli.stderr).slice(-4000);
-
-  if (existsSync(target)) {
-    // A symlinked skill: remove the link, never what it points to.
-    if (lstatSync(target).isSymbolicLink()) await rm(target, { force: true });
-    else await rm(target, { recursive: true, force: true });
-    output += '\n(skills CLI가 지우지 않은 폴더를 직접 삭제했습니다)';
+  const cliFirst = await cliRemovesOnly(folder, target, scope, scope === 'user' ? home : projectPath!, home, env);
+  let output = '(skills CLI가 다른 폴더까지 지울 수 있어 이 폴더만 직접 지웠습니다. lock 파일은 그대로입니다)';
+  if (cliFirst) {
+    // every agent reading this folder: removing it is removing it for all of them
+    const cli = await run(process.execPath, [SKILLS_CLI_PATH, 'remove', folder, ...place.agents.flatMap((a) => ['-a', a]), '-y', ...(scope === 'user' ? ['-g'] : [])], {
+      cwd: scope === 'user' ? home : projectPath!,
+      env,
+      timeoutMs: 2 * 60_000,
+    }).catch((err) => ({ exitCode: -1, stdout: '', stderr: String(err), timedOut: false }));
+    output = (cli.stdout + cli.stderr).slice(-4000);
   }
-  const gone = !existsSync(target);
+
+  const left = await lstat(target).catch(() => null);
+  if (left) {
+    // A symlinked skill: remove the link, never what it points to.
+    if (left.isSymbolicLink()) await rm(target, { force: true });
+    else await rm(target, { recursive: true, force: true });
+    if (cliFirst) output += '\n(skills CLI가 지우지 않은 폴더를 직접 삭제했습니다)';
+  }
+  const gone = !(await lstat(target).catch(() => null));
   return { ok: gone, message: gone ? '스킬을 삭제했습니다' : '스킬 폴더를 지우지 못했습니다', output, ...(quarantine ? { quarantine } : {}) };
 }

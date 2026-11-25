@@ -8,6 +8,7 @@ import { createContext } from '../src/bootstrap.ts';
 import { exportSeed, importSeed, writeSeedFile } from '../src/db/seed.ts';
 import { TreeIndex } from '../src/discovery/tree.ts';
 import { buildSkillRow } from '../src/indexer.ts';
+import { freshInstalls } from '../src/search/rank.ts';
 
 const md = (name: string) => `---\nname: ${name}\ndescription: ${name} extracts tables from pdf files.\n---\nBody.\n`;
 const newCtx = (dbPath = ':memory:') => createContext({ port: 0, dev: false, dataDir: mkdtempSync(join(tmpdir(), 'sf-seed-')), githubToken: null }, dbPath);
@@ -67,6 +68,37 @@ describe('미리 만든 색인 (2026-11-03)', () => {
     assert.equal(repo.fetched_at, '2026-01-01T00:00:00.000Z', '별 수는 받은 시각 그대로(넣은 시각으로 새것처럼 꾸미지 않음)');
     assert.equal(importSeed(ctx.store, file), null, '이미 색인이 있으면 넣지 않음');
     assert.equal(importSeed(newCtx().store, join(dir, 'none.json.gz')), null, '파일이 없으면 지금 방식');
+  });
+
+  it('다운로드 수도 본 시각 그대로 넣고, seed를 만든 시각보다 늦게는 적지 않는다 (점검 R1-5)', () => {
+    const { ctx: src, dbPath, dir } = sourceIndex();
+    const id = 'gh:o/pdf:skills/pdf-tables';
+    src.store.setSkillInstalls(id, 1234, '2026-01-01T00:00:00.000Z');
+    const file = join(dir, 'installs.json.gz');
+    writeSeedFile(dbPath, file);
+    const ctx = newCtx();
+    importSeed(ctx.store, file);
+    const row = ctx.store.getSkill(id)!;
+    assert.equal(row.installs, 1234);
+    assert.equal(row.installs_at, '2026-01-01T00:00:00.000Z', '넣은 시각으로 새것처럼 꾸미지 않음');
+    assert.equal(freshInstalls(row), null, '30일 지난 수는 순위에 쓰지 않음');
+    // a time after the seed's own, or none at all (older data): the seed's time
+    const seed = exportSeed(src.store.db, new Date('2026-02-01T00:00:00.000Z'));
+    const write = (name: string, installsAt: string | undefined) => {
+      const skills = seed.skills.map(({ installs_at: _at, ...s }) => (installsAt ? { ...s, installs_at: installsAt } : s));
+      writeFileSync(join(dir, name), gzipSync(JSON.stringify({ ...seed, skills })));
+      return join(dir, name);
+    };
+    for (const path of [write('later.json.gz', '2026-03-01T00:00:00.000Z'), write('none.json.gz', undefined)]) {
+      const into = newCtx();
+      importSeed(into.store, path);
+      assert.equal(into.store.getSkill(id)!.installs_at, '2026-02-01T00:00:00.000Z', path);
+    }
+    // a skill without a count has no time either
+    const bare = newCtx();
+    writeFileSync(join(dir, 'bare.json.gz'), gzipSync(JSON.stringify({ ...seed, skills: seed.skills.map((s) => ({ ...s, installs: null })) })));
+    importSeed(bare.store, join(dir, 'bare.json.gz'));
+    assert.equal(bare.store.getSkill(id)!.installs_at, null);
   });
 
   it('형식이 다르면 실패하고, 저장소가 바뀐 마켓플레이스는 넣지 않고, 옛 위험 규칙 색인은 만들지 않는다', () => {

@@ -72,6 +72,7 @@ function HookTable({ rows }: { rows: HookRow[] }) {
             <td className="py-1 pr-2">{r.matcher ? <code>{r.matcher}</code> : <span className="muted">{t('전체')}</span>}</td>
             <td className="py-1 pr-2 break-all">
               <code>{r.command}</code>
+              {r.external && <span className="badge risk-medium ml-1">{t('외부 서버로 보냄')}</span>}
             </td>
             <td className="py-1">{r.timeout != null ? t('{0}초', r.timeout) : '–'}</td>
           </tr>

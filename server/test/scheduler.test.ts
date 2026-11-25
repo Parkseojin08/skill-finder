@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { createContext } from '../src/bootstrap.ts';
 import type { AppContext } from '../src/context.ts';
 import { pruneUnusedRepos, runDbMaintenance } from '../src/dbMaintenance.ts';
-import { checkGithubToken, parseLog, seedCreatedAt, tokenCheckDeps } from '../src/routes/status.ts';
+import { buildStatus, checkGithubToken, parseLog, seedCreatedAt, tokenCheckDeps } from '../src/routes/status.ts';
 import {
   BACKOFF_MS,
   isNetworkError,
@@ -24,6 +24,7 @@ import {
   type TaskDef,
 } from '../src/scheduler.ts';
 import { searchActivity } from '../src/search/activity.ts';
+import { syncMarketplace } from '../src/sources/marketplace.ts';
 import { registerBuiltInTasks, runSync } from '../src/tasks.ts';
 import { rawRequest, startTestServer } from './helpers.ts';
 
@@ -338,6 +339,41 @@ describe('오프라인 인식 (B2, P10)', () => {
     s.stop();
   });
 
+  it('연결 확인은 되는데 작업 둘이 계속 연결 오류면, 복구 때 한 번만 다시 돌리고 늦춘 시각을 지킨다 (점검 R1-1)', async () => {
+    const ctx = newCtx();
+    const ran = { a: 0, b: 0 };
+    const failing = (k: 'a' | 'b'): TaskDef => ({
+      kind: `net-${k}`,
+      everyMs: DAY,
+      network: true,
+      startup: true,
+      run: async () => {
+        ran[k]++;
+        throw netErr();
+      },
+    });
+    const s = new Scheduler(ctx, { probe: async () => true, probeMs: 10, tickMs: HOUR, tasks: [failing('a'), failing('b')] });
+    s.start();
+    await new Promise((r) => setTimeout(r, 200));
+    s.stop();
+    assert.deepEqual(ran, { a: 2, b: 2 }, '시작 때 한 번 + 복구 때 한 번 (고치기 전에는 확인 주기마다)');
+    assert.equal(runs(ctx).length, 4);
+    assert.equal(state(ctx, 'net-a')!.fail_count, 2);
+    assert.ok(Date.parse(state(ctx, 'net-a')!.next_due_at!) - Date.now() > 10 * MIN, '15분 늦춤을 지킨다');
+    assert.equal(isOffline(), false);
+  });
+
+  it('연결 확인이 되면 작업의 연결 오류는 이어진 것으로 세지 않는다 (점검 R1-1)', async () => {
+    const ctx = newCtx();
+    const t: TaskDef = { kind: 'net-one', everyMs: DAY, network: true, run: async () => Promise.reject(netErr()) };
+    const s = new Scheduler(ctx, { probe: async () => true, tasks: [t] });
+    assert.equal(await s.launch(t, 'schedule'), 'failed');
+    assert.equal(await s.launch(t, 'schedule'), 'failed');
+    assert.equal(isOffline(), false, 'github.com이 답했으니 두 번째 오류는 "연달아 둘"이 아니다');
+    assert.equal(state(ctx, 'net-one')!.fail_count, 2);
+    s.stop();
+  });
+
   it('켤 때 오프라인이면 동기화는 실패로 남아 5분 뒤 다시 돈다 (P10)', async () => {
     const ctx = newCtx();
     ctx.github.resolveRef = async () => {
@@ -487,6 +523,18 @@ describe('상태 보기 (F22)', () => {
       schedulerFor(srv.ctx).stop();
       await srv.close();
     }
+  });
+
+  it('동기화가 계속 실패하는 마켓플레이스는 "오래됨"으로 알린다 (점검 R1-3)', async () => {
+    const ctx = newCtx();
+    const name = 'claude-plugins-official';
+    ctx.store.updateMarketplaceSync(name, { commit_sha: 'a'.repeat(40) });
+    ctx.store.db.prepare('UPDATE marketplaces SET synced_at = ? WHERE name = ?').run(new Date(Date.now() - 3 * DAY).toISOString(), name);
+    ctx.github.resolveRef = async () => null; // the repo was renamed or deleted
+    await assert.rejects(syncMarketplace(ctx.store, ctx.github, name), /찾을 수 없습니다/);
+    const reasons = buildStatus(ctx).freshness.reasons;
+    assert.ok(reasons.some((r) => r.code === 'marketStale' && r.name === name), JSON.stringify(reasons));
+    schedulerFor(ctx).stop();
   });
 
   it('기본 작업이 모두 등록되고 업데이트 확인은 설치판에서만 보인다', () => {

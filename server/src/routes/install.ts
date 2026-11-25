@@ -12,7 +12,20 @@ import { recheckInstall, type HeadLookup } from '../install/recheck.ts';
 import { lastInsertedLogId, recordInstallCheck, runInstallScan, scanNeedsTick, type InstallScanResult } from '../install/record.ts';
 import { executeInstall } from '../install/run.ts';
 import { existingAgentFolders, undetectedAgents } from '../install/targets.ts';
-import { forgetPlugins, installedPluginCommits, listInstalledPlugins, pathKey, pluginCommitKey, pluginIndexInfo, pluginSkills, scanInstalledSkills, scanPluginSkills, type InstalledPlugin } from '../install/installed.ts';
+import {
+  forgetPlugins,
+  installedPluginCommits,
+  installedSkillIds,
+  listInstalledPlugins,
+  pathKey,
+  pluginCommitKey,
+  pluginIndexInfo,
+  pluginSkillRows,
+  pluginSkills,
+  scanInstalledSkills,
+  scanPluginSkills,
+  type InstalledPlugin,
+} from '../install/installed.ts';
 import { indexItem, storeLookup, type ResultItem } from '../search/result.ts';
 import { uninstallPlugin, uninstallSkill } from '../install/uninstall.ts';
 import { dropQuarantine, quarantineFolder, type QuarantineOutcome } from '../install/quarantine.ts';
@@ -84,8 +97,11 @@ export function endInstallTurn(): void {
   installing = false;
 }
 
-/** How the install recheck asks git for a head (B6), and the home folder for the user scope; tests replace them. */
-export type InstallRouterOptions = { head?: HeadLookup; home?: string };
+/**
+ * How the install recheck asks git for a head (B6), the home folder for the user scope, and the environment the
+ * skills CLI runs with (R2-4: it decides the folder the install checks; process.env by default); tests replace them.
+ */
+export type InstallRouterOptions = { head?: HeadLookup; home?: string; env?: NodeJS.ProcessEnv };
 
 export function installRouter(ctx: AppContext, opts: InstallRouterOptions = {}): Router {
   const r = Router();
@@ -105,7 +121,7 @@ export function installRouter(ctx: AppContext, opts: InstallRouterOptions = {}):
       return;
     }
     const plugin = skill.plugin_id ? (store.getPlugin(skill.plugin_id) ?? null) : null;
-    const plan = planInstall(skill, plugin, plugin ? (store.getMarketplace(plugin.marketplace) ?? null) : null);
+    const plan = planInstall(skill, plugin, storeLookup(store));
     if (plan.method === 'manual-only' || plan.disabled) {
       res.status(400).json({ error: plan.reason ?? '앱에서 설치할 수 없는 스킬입니다' });
       return;
@@ -144,7 +160,7 @@ export function installRouter(ctx: AppContext, opts: InstallRouterOptions = {}):
     const toKeep: string[] = [];
     if (plan.method === 'skills-cli' && scope !== 'local') {
       const confirmed = new Set(typeof parsed.data.overwrite === 'string' ? [parsed.data.overwrite] : (parsed.data.overwrite ?? []));
-      for (const existing of await existingAgentFolders(store, skill.id, plan.skillName!, scope, projectPath, agents, opts.home)) {
+      for (const existing of await existingAgentFolders(store, skill.id, plan.skillName!, scope, projectPath, agents, opts.home, opts.env)) {
         if (!(existing.same === true && existing.change === 'same')) toKeep.push(existing.path);
         if (existing.same === true) continue;
         if (!confirmed.has(existing.path)) {
@@ -161,18 +177,20 @@ export function installRouter(ctx: AppContext, opts: InstallRouterOptions = {}):
     installing = true;
     let out: ReturnType<typeof ndjson> | null = null;
     try {
-      // B6 (decision 11): what is fetched now is what was checked, or nothing is installed and that one is checked again
-      const recheck = await recheckInstall(ctx, skill, plan, opts.head);
-      if (!recheck.ok) {
-        res.status(recheck.code === 'changedSinceScan' ? 409 : 502).json({ ...recheck, error: recheck.message });
-        return;
-      }
-      // the file or run-config check, as the install tab showed it (cached): what needs the tick is enforced here too
+      // the file or run-config check, as the install tab showed it (cached): what needs the tick is enforced here too.
+      // Read before the recheck below, which may move a plugin's row to the head of an unchanged folder (R1-3): the
+      // cached check of the commit checked then still answers, instead of the whole run config downloaded again.
       let scan: InstallScanResult;
       try {
         scan = await runInstallScan(ctx, skill, plan);
       } catch (err) {
         scan = { kind: 'failed', error: String((err as Error).message ?? err) };
+      }
+      // B6 (decision 11): what is fetched now is what was checked, or nothing is installed and that one is checked again
+      const recheck = await recheckInstall(ctx, skill, plan, opts.head);
+      if (!recheck.ok) {
+        res.status(recheck.code === 'changedSinceScan' ? 409 : 502).json({ ...recheck, error: recheck.message });
+        return;
       }
       if (!acks.high && scanNeedsTick(scan)) {
         res.status(400).json({
@@ -186,7 +204,7 @@ export function installRouter(ctx: AppContext, opts: InstallRouterOptions = {}):
       out = ndjson(res);
       const stream = out;
       const settings = getSettings(store);
-      const env = { ...process.env, ...(settings.telemetryDisabled ? { DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1' } : {}) };
+      const env = { ...(opts.env ?? process.env), ...(settings.telemetryDisabled ? { DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1' } : {}) };
       const steps = buildSteps(plan, scope, projectPath, agents);
       const kept: QuarantineOutcome[] = [];
       for (const path of toKeep) {
@@ -219,7 +237,9 @@ export function installRouter(ctx: AppContext, opts: InstallRouterOptions = {}):
       // the install already ran: recording what was seen must not turn its answer into a failure (review 2026-11-05)
       if (logId != null) {
         try {
-          const flags = [...new Set([...(JSON.parse(skill.risk_json ?? '[]') as string[]), ...(plan.method === 'plugin' && plan.pluginId ? store.listSkillsByPlugin(plan.pluginId).flatMap((s) => JSON.parse(s.risk_json ?? '[]') as string[]) : [])])];
+          // a plugin's skills as installIsHighRisk counts them (R1-4: a repo's own marketplace too)
+          const together = plan.method === 'plugin' && plan.pluginId ? pluginSkillRows(store, plan.pluginId, plan.marketplace?.repo) : [];
+          const flags = [...new Set([...(JSON.parse(skill.risk_json ?? '[]') as string[]), ...together.flatMap((s) => JSON.parse(s.risk_json ?? '[]') as string[])])];
           recordInstallCheck(store, logId, { flags: flags as RiskFlag[], scan, acks: { ...acks, overwrite: acks.overwrite || replaced, scanFailed: acks.scanFailed || scan.kind === 'failed' }, pinned: plan.method === 'skills-cli' && !!plan.pinnedRef });
         } catch (err) {
           console.warn('[install] 설치 기록을 남기지 못했습니다:', String((err as Error).message ?? err).slice(0, 200));
@@ -393,17 +413,17 @@ export function installRouter(ctx: AppContext, opts: InstallRouterOptions = {}):
     // for a project shares its install folder (code review 2026-11-04).
     const applying = plugins.filter((p) => (p.scope !== 'project' && p.scope !== 'local') || projectPath);
     const seen = new Set<string>();
-    const pluginSkillRows = (await Promise.all(applying.map((p) => scanPluginSkills(store, { ...p, enabled: typeof p.enabled === 'boolean' ? p.enabled : null }))))
+    const inPlugins = (await Promise.all(applying.map((p) => scanPluginSkills(store, { ...p, enabled: typeof p.enabled === 'boolean' ? p.enabled : null }))))
       .flat()
       .filter((s) => !seen.has(s.path) && seen.add(s.path));
     // the index's card for each indexed one: provider, category and install method for the side filters
     const lookup = storeLookup(store);
     const items: Record<string, ResultItem> = {};
-    for (const s of [...skills, ...pluginSkillRows]) {
+    for (const s of [...skills, ...inPlugins]) {
       const row = s.skillId ? store.getSkill(s.skillId) : undefined;
       if (row && !items[row.id]) items[row.id] = indexItem(store, lookup, row);
     }
-    res.json({ plugins, pluginError: listed.error, skills, pluginSkills: pluginSkillRows, items, projects: store.listInstalledProjects() });
+    res.json({ plugins, pluginError: listed.error, skills, pluginSkills: inPlugins, items, projects: store.listInstalledProjects() });
   });
 
   // What is installed, by index id, for the "설치됨" badges on results (UI debate 3-1). Project skills are those of
@@ -417,16 +437,17 @@ export function installRouter(ctx: AppContext, opts: InstallRouterOptions = {}):
       return;
     }
     const project = asked ?? getSettings(store).defaultProjectPath;
-    const listed = await listInstalledPlugins();
-    // "installed" badges mean installed for Claude Code: other agents' folders are not read here (review 2026-11-04)
-    const skills = [
-      ...(await scanInstalledSkills(store, 'user', null, undefined, { agents: 'claude' })),
-      ...(isProjectDir(project) ? await scanInstalledSkills(store, 'project', project, undefined, { agents: 'claude' }) : []),
-    ];
+    // "installed" badges mean installed for Claude Code: other agents' folders are not read here (review 2026-11-04).
+    // The ids alone, without checking each folder's files (R1-5), while `claude plugin list` answers.
+    const [listed, user, inProject] = await Promise.all([
+      listInstalledPlugins(),
+      installedSkillIds(store, 'user', null, { agents: 'claude' }),
+      isProjectDir(project) ? installedSkillIds(store, 'project', project, { agents: 'claude' }) : Promise.resolve<string[]>([]),
+    ]);
     const inFolder = (p: InstalledPlugin) => !asked || (p.scope !== 'project' && p.scope !== 'local') || pathKey(p.projectPath ?? '') === pathKey(asked);
     res.json({
       plugins: listed.plugins.filter(inFolder).map((p) => ({ id: p.id, scope: p.scope })),
-      skills: skills.filter((s) => s.skillId).map((s) => ({ id: s.skillId, scope: s.scope })),
+      skills: [...user.map((id) => ({ id, scope: 'user' })), ...inProject.map((id) => ({ id, scope: 'project' }))],
     });
   });
 

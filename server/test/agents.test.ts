@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { createContext } from '../src/bootstrap.ts';
-import { agentDetected, agentFolders, AGENTS } from '../src/install/agents.ts';
+import { agentDetected, agentFolders, AGENTS, installFolders } from '../src/install/agents.ts';
 import { scanInstalledSkills } from '../src/install/installed.ts';
 import { SCAN_MAX_FILES } from '../src/install/scan.ts';
 
@@ -63,6 +63,33 @@ describe('다른 에이전트 표 (F9 1단계)', () => {
     assert.equal(agentFolders('user', 'C:\\home').length, 6, '전역 폴더는 모두 다르다');
   });
 
+  it('skills CLI가 쓰는 곳: 사용자 범위의 .agents/skills 공유 에이전트는 ~/.agents/skills에 설치된다 (R1-2)', () => {
+    const user = installFolders('user', 'C:\\home');
+    assert.equal(user.length, 2);
+    assert.deepEqual(user[0].agents.map((a) => a.id), ['claude-code']);
+    assert.equal(user[1].dir, join('C:\\home', '.agents', 'skills'));
+    assert.deepEqual(user[1].agents.map((a) => a.id), ['codex', 'cursor', 'gemini-cli', 'github-copilot', 'opencode']);
+    assert.deepEqual(installFolders('project', 'C:\\work\\app'), agentFolders('project', 'C:\\work\\app'), '프로젝트는 읽는 곳과 같다');
+  });
+
+  it('사용자 범위 Claude Code 설치 폴더는 skills CLI처럼 CLAUDE_CONFIG_DIR를 따른다 (R2-4)', () => {
+    const home = mkdtempSync(join(tmpdir(), 'sf-home-'));
+    const moved = join(tmpdir(), 'sf-claude-config');
+    const user = (env?: NodeJS.ProcessEnv) => installFolders('user', home, env);
+    assert.equal(user({ CLAUDE_CONFIG_DIR: moved })[0].dir, join(moved, 'skills'));
+    assert.deepEqual(user({ CLAUDE_CONFIG_DIR: moved })[0].agents.map((a) => a.id), ['claude-code']);
+    assert.equal(user({ CLAUDE_CONFIG_DIR: moved })[1].dir, join(home, '.agents', 'skills'), '다른 에이전트는 그대로');
+    assert.equal(user({ CLAUDE_CONFIG_DIR: `  ${moved} ` })[0].dir, join(moved, 'skills'), 'CLI처럼 앞뒤 공백은 뺀다');
+    assert.equal(user({ CLAUDE_CONFIG_DIR: '  ' })[0].dir, join(home, '.claude', 'skills'), '빈 값은 기본 위치');
+    assert.equal(user({ CLAUDE_CONFIG_DIR: 'cfg' })[0].dir, join(home, 'cfg', 'skills'), '상대 경로는 CLI가 도는 홈 폴더에서');
+    assert.equal(user({})[0].dir, join(home, '.claude', 'skills'));
+    // a home of the test's own: this machine's variable is not about it
+    assert.equal(user()[0].dir, join(home, '.claude', 'skills'));
+    assert.deepEqual(installFolders('project', home, { CLAUDE_CONFIG_DIR: moved }), agentFolders('project', home), '프로젝트 범위는 그대로');
+    // a child process reads the variable in any case on Windows
+    if (process.platform === 'win32') assert.equal(user({ claude_config_dir: moved })[0].dir, join(moved, 'skills'));
+  });
+
   it('설정 폴더가 있으면 감지한다', () => {
     const home = mkdtempSync(join(tmpdir(), 'sf-home-'));
     mkdirSync(join(home, '.config', 'opencode'), { recursive: true });
@@ -89,11 +116,11 @@ describe('다른 에이전트 표 (F9 1단계)', () => {
     assert.deepEqual(Object.keys(by).sort(), ['gem', 'mine', 'shared']);
     assert.deepEqual(by.mine.agents.map((a) => a.id), ['claude-code']);
     assert.equal(by.mine.removable, true);
-    assert.match(by.mine.removeCommand, / -a claude-code -y -g$/);
+    assert.match(by.mine.removeCommand, / -a claude-code -g$/);
     assert.deepEqual(by.shared.agents.map((a) => a.id), ['codex', 'cursor'], '링크로 같은 폴더면 에이전트를 합친다');
     // stage 2 (decision 12): the app removes from every agents.ts folder (uninstall.ts agentSkillsRoot)
     assert.equal(by.shared.removable, true);
-    assert.match(by.shared.removeCommand, /remove shared -a codex -y -g$/);
+    assert.match(by.shared.removeCommand, /remove shared -a codex -g$/);
     assert.deepEqual(by.gem.agents.map((a) => a.name), ['Gemini CLI']);
 
     const onlyClaude = await scanInstalledSkills(s, 'user', null, undefined, { home, agents: 'claude' });
@@ -103,7 +130,9 @@ describe('다른 에이전트 표 (F9 1단계)', () => {
     skill(project, '.agents/skills', 'p2');
     const rows = await scanInstalledSkills(s, 'project', project, undefined, { home });
     assert.deepEqual(rows.map((r) => [r.folder, r.agents.length, r.removable]), [['p1', 1, true], ['p2', 5, true]]);
-    assert.match(rows[1].removeCommand, /-a codex -a cursor -a gemini-cli -a github-copilot -a opencode -y$/);
+    assert.match(rows[1].removeCommand, /-a codex -a cursor -a gemini-cli -a github-copilot -a opencode$/);
+    // R1-11: run by hand (the exported list), so the CLI asks before removing (D-5, D#410d)
+    assert.ok(![...user, ...rows].some((r) => r.removeCommand.split(' ').includes('-y')), '직접 실행할 명령에는 -y 없음');
   });
 });
 

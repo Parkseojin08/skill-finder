@@ -2,20 +2,20 @@ import { useEffect, useRef, useState } from 'react';
 import { ApiError, apiGet, apiSend } from '../api.ts';
 import { FolderInput } from '../components/FolderInput.tsx';
 import { Icon } from '../components/Icon.tsx';
-import { ResultCard, skillHref } from '../components/ResultCard.tsx';
+import { focusCardAt, ResultCard, skillHref } from '../components/ResultCard.tsx';
 import { useInstalled } from '../installed.ts';
 import { Translated } from '../components/Translated.tsx';
 import { TranslationNotice } from '../components/TranslationNotice.tsx';
 import { readPageSize, savePageSize } from '../lib/prefs.ts';
 import { ActiveFacets, FacetPanel, matchFacets, NO_FACETS, type Facets } from '../components/FacetPanel.tsx';
 import { stackExclude, type StackTag } from '../lib/searchExtras.ts';
-import { itemRepo, useOwnerPrefs } from '../lib/ownerPrefs.ts';
+import { itemRepo, placeWithoutRepo, useOwnerPrefs } from '../lib/ownerPrefs.ts';
 import '../components/search/search-stage2.css';
 import '../components/search/owner-prefs.css';
 import type { RecommendResult as BaseResult, ResultItem, SettingsResponse } from '../types.ts';
 
 /** The answer with F21's detected stack and F20's hidden count (types.ts stays as it is). */
-type RecommendResult = BaseResult & { stack?: StackTag[]; hiddenByPrefs?: number };
+type RecommendResult = BaseResult & { stack?: StackTag[]; hiddenByPrefs?: number; ignoredExtra?: string[] };
 
 type SkillMatch = RecommendResult['skills'][number];
 import { t } from '../i18n.ts';
@@ -66,6 +66,17 @@ export function RecommendPage({ onOpen }: { onOpen: (item: ResultItem, from: und
   const [showHidden, setShowHidden] = useState(false);
   const ownerPrefs = useOwnerPrefs();
   const listRef = useRef<HTMLDivElement>(null);
+  /** The whole page: the toolbar (listRef) is not drawn when no card is left. */
+  const pageRef = useRef<HTMLDivElement>(null);
+  /** After a card's repository is hidden from its "…" menu (the card leaves at once): the place on the page whose
+   *  card takes the focus once the page has drawn, or the "숨긴 저장소의 결과 … 보기" button when none is left. */
+  const focusAt = useRef<number | null>(null);
+  useEffect(() => {
+    if (focusAt.current == null) return;
+    const at = focusAt.current;
+    focusAt.current = null;
+    focusCardAt(pageRef.current, at);
+  });
 
   useEffect(() => {
     apiGet<SettingsResponse>('/settings')
@@ -101,6 +112,13 @@ export function RecommendPage({ onOpen }: { onOpen: (item: ResultItem, from: und
         setStack(r.stack ?? []);
         setOffStack(new Set());
       }
+      // added words that give no search word: say why and drop them, so a dead chip does not stay on (D#3e82)
+      const ignored = r.ignoredExtra ?? [];
+      if (tuning && ignored.length) {
+        setWordMsg(t('찾는 데 쓸 수 없는 단어라 뺐습니다(너무 흔하거나 짧음): {0}', ignored.join(', ')));
+        setAdded((a) => a.filter((w) => !ignored.includes(w)));
+        setTerms((ts) => ts.filter((w) => !ignored.includes(w) || r.keywords.some((k) => k.term === w)));
+      }
     } catch (e) {
       setResult(null);
       const status = e instanceof ApiError ? e.status : 0;
@@ -131,6 +149,7 @@ export function RecommendPage({ onOpen }: { onOpen: (item: ResultItem, from: und
     const w = newWord.trim().toLowerCase();
     setWordMsg(null);
     if (terms.includes(w)) return setWordMsg(t('이미 있는 단어입니다.'));
+    if (added.length >= 20) return setWordMsg(t('단어는 20개까지 더할 수 있습니다.'));
     if (!/^[a-z][a-z0-9-]{1,40}$/.test(w)) return setWordMsg(t('스킬 설명이 영어라 영어 단어만 더할 수 있습니다(영문·숫자·-, 2~41자). 예: typescript, nextjs'));
     const nextAdded = [...added, w];
     setTerms([w, ...terms]);
@@ -164,7 +183,7 @@ export function RecommendPage({ onOpen }: { onOpen: (item: ResultItem, from: und
   };
 
   return (
-    <div className="page recommend-page">
+    <div className="page recommend-page" ref={pageRef}>
       <h1>{t('README 추천')}</h1>
       <p className="muted">
         {t('프로젝트 폴더를 고르면 맨 위의 README를 읽고, 이 프로젝트와 비슷한 스킬을 다운로드·인기 순으로 보여 줍니다. AI 없이 README의 단어로만 찾습니다. README가 없으면 package.json 같은 설명 파일과 CLAUDE.md·AGENTS.md를 읽습니다.')}
@@ -287,7 +306,7 @@ export function RecommendPage({ onOpen }: { onOpen: (item: ResultItem, from: und
               {hiddenByPrefs > 0 ? (
                 <>
                   {t('숨긴 저장소의 스킬만 비슷합니다.')}{' '}
-                  <button type="button" className="linkish" onClick={() => void analyze(analyzedPath || projectPath, { off, added, offStack }, true)}>
+                  <button type="button" className="linkish" data-hidden-repos="" onClick={() => void analyze(analyzedPath || projectPath, { off, added, offStack }, true)}>
                     {t('숨긴 저장소의 결과 {0}개 · 보기', hiddenByPrefs)}
                   </button>
                 </>
@@ -335,6 +354,8 @@ export function RecommendPage({ onOpen }: { onOpen: (item: ResultItem, from: und
                       <button
                         type="button"
                         className="status-chip action"
+                        // takes the focus when hiding a card's repo left no card (focusAt)
+                        data-hidden-repos=""
                         title={t('숨긴 저장소의 비슷한 스킬입니다. 이번만 숨김 없이 다시 찾습니다(숨긴 목록은 그대로, 설정에서 관리).')}
                         onClick={() => void analyze(analyzedPath || projectPath, { off, added, offStack }, true)}
                       >
@@ -397,6 +418,14 @@ export function RecommendPage({ onOpen }: { onOpen: (item: ResultItem, from: und
                         href={skillHref(m.item.id, undefined, analyzedPath)}
                         installed={installedAs(m.item)}
                         onSelect={() => onOpen(m.item, undefined, analyzedPath)}
+                        // its repo's cards leave at once (hiddenNow): the focus goes to the card that takes its place
+                        onRepoHidden={
+                          showHidden
+                            ? undefined
+                            : () => {
+                                focusAt.current = placeWithoutRepo(pageItems.map((x) => itemRepo(x.item)), i);
+                              }
+                        }
                       />
                       <p className="muted small matched-terms">{t('겹친 단어: {0}', m.matchedTerms.join(', '))}</p>
                     </div>

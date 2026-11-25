@@ -12,13 +12,14 @@ import { TreeIndex } from '../src/discovery/tree.ts';
 import { buildSkillRow, pluginFtsText } from '../src/indexer.ts';
 import { matchSkills } from '../src/recommend/readme.ts';
 import { bumpIndexGeneration, indexGeneration, pruneSearchCache, trackIndexChanges } from '../src/search/indexGeneration.ts';
-import { installsSuspect } from '../src/search/installsSuspect.ts';
+import { installsSuspect, mayBeSuspect } from '../src/search/installsSuspect.ts';
 import { ftsAllQuery, ftsQuery, runSearch, type SearchDeps, type SearchEvent } from '../src/search/pipeline.ts';
 import { queryAliases } from '../src/search/queryAliases.ts';
 import { lexicalMatch } from '../src/search/rank.ts';
 import { spellingSuggestion, swapCorrection } from '../src/search/spelling.ts';
 import { getSettings, saveSettings } from '../src/settings.ts';
-import { REPO_META_RETRY, refreshRepoMeta, startSync } from '../src/tasks.ts';
+import { isNetworkError, type TaskOutcome } from '../src/scheduler.ts';
+import { REPO_META_RETRY, runRepoMeta, startSync } from '../src/tasks.ts';
 
 type Results = Extract<SearchEvent, { type: 'results' }>;
 
@@ -186,6 +187,17 @@ describe('B4 검색 정확도', () => {
     assert.equal(m.any, 1);
     assert.deepEqual(m.aliased, [{ from: 'ppt', to: ['pptx'] }]);
     assert.equal(lexicalMatch('pdf tables', 'pdf', 'Extract tables').aliased, undefined);
+    // only the table's own entries: "constructor" found Object.prototype's and threw "a is not iterable" (전체 점검)
+    for (const k of Object.getOwnPropertyNames(Object.prototype)) assert.deepEqual([...queryAliases(`typescript ${k}`)], [], k);
+    assert.equal(ftsQuery(['typescript constructor']), '"typescript" OR "constructor"');
+    assert.deepEqual(lexicalMatch('constructor', 'ts-constructor', 'Constructor patterns.'), { name: 1, text: 1, any: 1, phrase: 0 });
+  });
+
+  it('결정 5: 별칭 표에 없는 Object 이름(constructor)이 든 검색어도 검색된다', async () => {
+    const ctx = newCtx();
+    addSkill(ctx, 'o/r', 'ts', 'ts-constructor-patterns', 'TypeScript constructor patterns for dependency injection.');
+    const r = await search(deps(ctx), 'typescript constructor');
+    assert.ok(r.final.items.some((i) => i.name === 'ts-constructor-patterns'), r.final.items.map((i) => i.name).join(','));
   });
 
   it('결정 5: 별칭으로 찾은 결과가 있으면 결과에 그 별칭을 알린다', async () => {
@@ -273,8 +285,57 @@ describe('F18 다운로드 수 의심 (결정 7)', () => {
     assert.equal(copy.installs, undefined);
     assert.deepEqual(copy.installsSuspect, { installs: 880_000, reasons: ['ratio'] });
     assert.equal(ctx.store.getSkill(copy.id)!.installs, 880_000, '저장값은 그대로(DB 변경 없음)');
-    const early = r.events.find((e) => e.type === 'candidates') as Extract<SearchEvent, { type: 'candidates' }> | undefined;
-    if (early) assert.ok(!early.items.some((i) => i.installs === 880_000), '첫 카드도 같은 규칙');
+    const cards = r.events.filter((e): e is Extract<SearchEvent, { type: 'candidates' }> => e.type === 'candidates');
+    assert.ok(cards.length > 0);
+    for (const e of cards) assert.ok(!e.items.some((i) => i.installs === 880_000), '첫 카드도 같은 규칙');
+    // the cards sent after skills.sh answered carry its counts: the suspected one only as the badge
+    const last = cards.at(-1)!.items;
+    assert.equal(last.find((i) => i.name === 'pdf-tables')?.installs, 1200, 'skills.sh 뒤의 카드');
+    assert.deepEqual(last.find((i) => i.name === 'pdf-tables-fast')?.installsSuspect, { installs: 880_000, reasons: ['ratio'] });
+  });
+
+  it('판정할 규칙이 없는 다운로드 수는 후보마다 저장소의 별 수를 읽지 않는다 (전체 점검)', async () => {
+    const readsFor = async (n: number) => {
+      const ctx = newCtx();
+      for (let i = 0; i < n; i++) ctx.store.setSkillInstalls(addSkill(ctx, 'small/kit', `s${i}`, `pdf-tables-${i}`, `Extract PDF tables, variant ${i}.`), 500);
+      let reads = 0;
+      const real = ctx.store.getRepo.bind(ctx.store);
+      ctx.store.getRepo = (r) => {
+        if (r === 'small/kit') reads++;
+        return real(r);
+      };
+      const { final } = await search(deps(ctx), 'pdf tables');
+      assert.equal(final.items.length, n);
+      return reads;
+    };
+    // what stays is read once per repo (stored stars, license, the star checks)
+    assert.equal(await readsFor(8), await readsFor(1));
+    const row = { repo: 'a/b', origin: 'generic' };
+    assert.equal(mayBeSuspect({ ...row, installs: 999 }), false);
+    assert.equal(mayBeSuspect({ ...row, installs: 1000 }), true);
+    assert.equal(mayBeSuspect({ ...row, installs: null }), false);
+    assert.equal(mayBeSuspect({ ...row, installs: 900_000, origin: 'wellknown' }), false);
+    assert.equal(mayBeSuspect({ ...row, installs: 900_000, exempt: true }), false);
+    assert.equal(mayBeSuspect({ ...row, installs: 900_000, repo: null }), false);
+  });
+
+  it('마지막 별 확인에서 의심이 된 수는 인기 점수(P)의 최댓값에도 들지 않는다 (전체 점검)', async () => {
+    const ctx = newCtx();
+    stars(ctx, 'big/skills', 9000);
+    // copycat/tools has no stored star count: its 18 stars arrive only with the final star check (not stored here)
+    ctx.github.getRepoMeta = async (r) => (r === 'copycat/tools' ? ({ full_name: r, stars: 18 } as never) : (ctx.store.getRepo(r) ?? null));
+    addSkill(ctx, 'big/skills', 'pdf', 'pdf-tables', 'Extract tables from PDF files.');
+    addSkill(ctx, 'copycat/tools', 'pdf', 'pdf-tables-fast', 'Extract tables from PDF files quickly.');
+    const hits = [
+      { id: 'big/skills/pdf-tables', source: 'big/skills', skillId: 'pdf', name: 'pdf-tables', installs: 1200 },
+      { id: 'copycat/tools/pdf-tables-fast', source: 'copycat/tools', skillId: 'pdf', name: 'pdf-tables-fast', installs: 880_000 },
+    ];
+    const r = await search(deps(ctx, { skillsSh: async () => hits }), 'pdf tables');
+    const copy = r.final.items.find((i) => i.name === 'pdf-tables-fast')!;
+    assert.equal(copy.installs, undefined);
+    assert.deepEqual(copy.installsSuspect?.reasons, ['ratio']);
+    assert.equal(r.final.items[0].name, 'pdf-tables');
+    assert.equal(r.final.items[0].breakdown.P, 1, '의심 수(880,000)가 아니라 1,200이 기준');
   });
 
   it('README 추천도 의심 수를 "모름"으로 보고 정렬한다 (문제 P4)', () => {
@@ -315,12 +376,13 @@ describe('P5 별 정보 갱신이 깨진 응답 하나에 멈추지 않는다', 
     const v = JSON.parse(String(init.body)).variables as Record<string, string>;
     return `${v.o0}/${v.n0}`;
   };
+  const stored = (o: TaskOutcome) => (o && o.counts ? o.counts.stored : undefined);
 
   it('잘린 JSON은 그 묶음만 한 번 더 묻는다', async () => {
     const ctx = manyRepos(150);
     let calls = 0;
     globalThis.fetch = (async (_u: string, init: RequestInit) => (++calls === 1 ? new Response('{"data": {"r0": ', { status: 200 }) : ok(init))) as typeof fetch;
-    assert.equal(await refreshRepoMeta(ctx), 150);
+    assert.equal(stored(await runRepoMeta(ctx)), 150);
     assert.equal(calls, 3);
   });
 
@@ -332,7 +394,8 @@ describe('P5 별 정보 갱신이 깨진 응답 하나에 멈추지 않는다', 
       if (firstRepo(init) === asked[0]) throw new TypeError('fetch failed');
       return ok(init);
     }) as typeof fetch;
-    assert.equal(await refreshRepoMeta(ctx), 150);
+    const out = await runRepoMeta(ctx);
+    assert.deepEqual([stored(out), out && out.counts?.left], [150, 100]);
     assert.equal(asked.length, 4, '첫 묶음 두 번, 나머지 두 묶음 한 번씩');
   });
 
@@ -343,7 +406,7 @@ describe('P5 별 정보 갱신이 깨진 응답 하나에 멈추지 않는다', 
       calls++;
       throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } });
     }) as typeof fetch;
-    assert.equal(await refreshRepoMeta(ctx), 0);
+    await assert.rejects(runRepoMeta(ctx), (e) => isNetworkError(e));
     assert.equal(calls, 6, '세 묶음 × 두 번');
   });
 });

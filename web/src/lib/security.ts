@@ -16,7 +16,8 @@ export type PermissionTableData = Record<PermissionKind, PermissionCell> & { oth
 /** The detail with the F1 fields. */
 export type DetailSecurity = { riskEvidence?: RiskEvidenceMap; permissions?: PermissionTableData };
 
-export type HookRow = { event: string; matcher: string | null; command: string; timeout: number | null; note: 'everyTime' | 'approval' | null; source: string };
+/** `external`: an http hook that sends the hook's input to a host other than this PC. */
+export type HookRow = { event: string; matcher: string | null; command: string; timeout: number | null; note: 'everyTime' | 'approval' | null; source: string; external?: boolean };
 export type McpRow = {
   name: string;
   transport: 'stdio' | 'http' | 'sse';

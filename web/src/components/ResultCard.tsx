@@ -28,6 +28,16 @@ export function skillHref(id: string, from?: OpenedFrom, project?: string | null
   return `/skill?${q}`;
 }
 
+/**
+ * Focus after cards left a result list under `root`: the card now at `at` (the last one when fewer are left), else
+ * the "숨긴 저장소 … 보기" button (`data-hidden-repos`).
+ */
+export function focusCardAt(root: ParentNode | null | undefined, at: number): void {
+  const links = root?.querySelectorAll<HTMLElement>('.results a.card-link');
+  if (links?.length) links[Math.min(at, links.length - 1)].focus({ preventScroll: at === 0 });
+  else root?.querySelector<HTMLElement>('[data-hidden-repos]')?.focus();
+}
+
 /** A plain left click opens the skill in place; with a modifier or the middle button the browser opens the link. */
 const plainClick = (e: MouseEvent) => e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
 
@@ -39,6 +49,7 @@ export function ResultCard({
   href,
   installed,
   onSelect,
+  onRepoHidden,
 }: {
   item: ResultItem;
   position: number;
@@ -50,6 +61,8 @@ export function ResultCard({
   /** Where it is installed ("개인", "플러그인 프로젝트"), when known. */
   installed?: string | null;
   onSelect: () => void;
+  /** This card's repository was hidden from its "…" menu (the list may drop the card: where the focus goes). */
+  onRepoHidden?: () => void;
 }) {
   const { ko, waiting } = useKorean(item.description, position);
   const suspect = (item as SearchItem).installsSuspect;
@@ -91,7 +104,7 @@ export function ResultCard({
         <span className="card-actions">
           <FavoriteButton id={item.id} name={item.name} />
           {/* F20: hide this repository, trust its owner */}
-          <OwnerPrefMenu repo={itemRepo(item)} />
+          <OwnerPrefMenu repo={itemRepo(item)} onHidden={onRepoHidden} />
         </span>
       </div>
       <p className="summary clamp" title={ko ? item.description : undefined} lang={ko ? (TRANSLATE_TO ?? 'en') : 'en'}>

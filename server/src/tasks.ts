@@ -14,7 +14,7 @@ import { searchActivity } from './search/activity.ts';
 import { bumpIndexGeneration, pruneSearchCache, trackIndexChanges } from './search/indexGeneration.ts';
 import { getSettings, SEARCH_LOG_KEEP_MS } from './settings.ts';
 import { pool, sleep } from './util/limiter.ts';
-import { registerTask, schedulerFor, type TaskOutcome } from './scheduler.ts';
+import { isNetworkError, registerTask, schedulerFor, type TaskOutcome } from './scheduler.ts';
 import { runDbMaintenance } from './dbMaintenance.ts';
 import { runUpdateCheck, UPDATE_CHECK_EVERY_MS } from './update.ts';
 
@@ -83,6 +83,7 @@ export function startSync(ctx: AppContext, marketplace?: string, force = false):
       for (const name of eager.sort((a, b) => pending.get(a)! - pending.get(b)!)) {
         await indexPending(ctx, name, ctl);
         flush(); // each marketplace's skills searchable as soon as they are in (D#323b)
+        await ctl.checkpoint(); // cancelled while reading skills: no further marketplace, no auto-collect
       }
     });
     pruneSearchCache(ctx.store);
@@ -101,6 +102,8 @@ export async function runSync(ctx: AppContext): Promise<TaskOutcome> {
   const job = startSync(ctx);
   await ctx.jobs.wait(job.id);
   const outcome = syncOutcomes.get(job);
+  // stopped by the user: not a run that went well (as a cancelled job with a row of its own is written)
+  if (job.status === 'cancelled') return { skipped: true, note: '중단됨' };
   if (job.status === 'error') throw new Error(job.errors.at(-1) ?? '동기화 실패');
   if (outcome && outcome.read === 0 && outcome.error) throw outcome.error;
   return { counts: { marketplaces: outcome?.read ?? 0, done: job.done, total: job.total, errors: job.errors.length } };
@@ -186,25 +189,11 @@ async function repoMetaPass(ctx: AppContext, got: { stored: number; left: number
 }
 
 /**
- * Keeps star counts of the repos skills come from current (GraphQL, 100 per call), so a search reads them
- * from the database instead of asking GitHub per repo, and fills repos never fetched (indexed without a
- * token). Steps aside while a search runs; does nothing without a token. Errors are logged, not thrown.
+ * Scheduler task "별 정보 갱신": keeps star counts of the repos skills come from current (GraphQL, 100 per call), so a
+ * search reads them from the database instead of asking GitHub per repo, and fills repos never fetched (indexed
+ * without a token). Steps aside while a search runs; skipped without a token. A pass GitHub could not answer fails
+ * (and is retried by the scheduler).
  */
-export async function refreshRepoMeta(ctx: AppContext): Promise<number> {
-  if (repoMetaRunning || !ctx.github.hasToken) return 0;
-  repoMetaRunning = true;
-  const got = { stored: 0, left: 0 };
-  try {
-    await repoMetaPass(ctx, got);
-  } catch (err) {
-    console.warn('[repo-meta]', String((err as Error).message ?? err).slice(0, 200));
-  } finally {
-    repoMetaRunning = false;
-  }
-  return got.stored;
-}
-
-/** Scheduler task "별 정보 갱신": as refreshRepoMeta, but a pass GitHub could not answer fails (and is retried). */
 export async function runRepoMeta(ctx: AppContext): Promise<TaskOutcome> {
   if (!ctx.github.hasToken) return { skipped: true, note: '토큰 없음' };
   if (repoMetaRunning) return { skipped: true, note: '이미 갱신 중' };
@@ -234,6 +223,15 @@ async function yieldToSearch(): Promise<void> {
 }
 let riskRecheckRunning = false;
 
+/**
+ * Every download of the batch failed to connect: the network is down, and the first error is returned to be thrown
+ * (pool() keeps errors as results). A gone file is an answer (a status, not a throw) and does not count.
+ */
+function batchOffline(results: ReadonlyArray<{ ok: true } | { ok: false; error: unknown } | undefined>): unknown {
+  const failed = results.filter((r): r is { ok: false; error: unknown } => !!r && !r.ok);
+  return results.length > 0 && failed.length === results.length && failed.every((r) => isNetworkError(r.error)) ? failed[0]!.error : undefined;
+}
+
 /** One re-check pass; adds to `got` as it goes, throws on what stops it (the time of the pass is then not saved). */
 async function riskRecheckPass(ctx: AppContext, now: number, got: { checked: number; changed: number }, signed = { n: 0 }): Promise<void> {
   for (let after = ''; ; ) {
@@ -247,6 +245,8 @@ async function riskRecheckPass(ctx: AppContext, now: number, got: { checked: num
       // B8: the signature of a row indexed before it, from the file read anyway (recheckRisk checked it is the same text)
       return next ? { ...next, minhash: row.minhash == null ? minhashBytes(skillMinhash(r.text!)) : null } : null;
     });
+    const down = batchOffline(results);
+    if (down) throw down; // before the time of the pass is saved: the scheduler backs off and runs it again on recovery
     ctx.store.transaction(() => {
       rows.forEach((row, i) => {
         const res = results[i];
@@ -263,6 +263,7 @@ async function riskRecheckPass(ctx: AppContext, now: number, got: { checked: num
   try {
     await minhashFillPass(ctx, signed);
   } catch (err) {
+    if (isNetworkError(err)) throw err; // the network went: the pass is not done, tried again like any failed run
     console.warn('[minhash fill]', String((err as Error).message ?? err).slice(0, 200));
   }
   ctx.store.setSetting(RISK_RECHECK_KEY, new Date(now).toISOString());
@@ -292,14 +293,19 @@ async function minhashFillPass(ctx: AppContext, signed: { n: number }): Promise<
       after = '';
       break;
     }
-    after = rows.at(-1)!.id;
-    read += rows.length;
     const results = await pool(rows, 8, async (row) => {
       await yieldToSearch();
       const r = await ctx.github.getRawText(row.repo!, row.ref!, skillMdPath(row.dir_path!));
       if (r.text == null || skillMdHash(r.text) !== row.skill_md_sha256) return null;
       return minhashBytes(skillMinhash(r.text));
     });
+    const down = batchOffline(results);
+    if (down) {
+      ctx.store.setSetting(MINHASH_FILL_KEY, after); // the cursor stays in front of the batch that was not read
+      throw down;
+    }
+    after = rows.at(-1)!.id;
+    read += rows.length;
     ctx.store.transaction(() => {
       rows.forEach((row, i) => {
         const res = results[i];
@@ -316,29 +322,13 @@ function riskRecheckDone(ctx: AppContext, got: { checked: number; changed: numbe
 }
 
 /**
- * Checks stored skills again after the risk rules changed (RISK_RULES_VERSION): reads each SKILL.md at the
- * commit it was indexed from (raw.githubusercontent.com, not the API quota) and recomputes the flags that come
- * from the text. One pass in id order, 50 rows per transaction, stepping aside while a search runs. Rows that
- * could not be read (gone, or a different file) keep their old version and are tried on the next pass, at most
- * once a day (RISK_RECHECK_EVERY_MS) however often the app is restarted. `changed`: rows whose flags changed.
+ * Scheduler task "위험 규칙 재검사": checks stored skills again after the risk rules changed (RISK_RULES_VERSION):
+ * reads each SKILL.md at the commit it was indexed from (raw.githubusercontent.com, not the API quota) and
+ * recomputes the flags that come from the text. One pass in id order, 50 rows per transaction, stepping aside while
+ * a search runs. Rows that could not be read (gone, or a different file) keep their old version and are tried on the
+ * next pass, at most once a day (RISK_RECHECK_EVERY_MS) however often the app is restarted. A pass that broke (no
+ * connection) fails and is not counted as that day's pass. `changed`: rows whose flags changed.
  */
-export async function recheckRiskRules(ctx: AppContext, now = Date.now()): Promise<{ checked: number; changed: number }> {
-  const last = ctx.store.getSetting<string>(RISK_RECHECK_KEY);
-  if (riskRecheckRunning || (last && now - Date.parse(last) < RISK_RECHECK_EVERY_MS)) return { checked: 0, changed: 0 };
-  riskRecheckRunning = true;
-  const got = { checked: 0, changed: 0 };
-  try {
-    await riskRecheckPass(ctx, now, got);
-  } catch (err) {
-    console.warn('[risk recheck]', String((err as Error).message ?? err).slice(0, 200));
-  } finally {
-    riskRecheckRunning = false;
-  }
-  riskRecheckDone(ctx, got);
-  return got;
-}
-
-/** Scheduler task "위험 규칙 재검사": as recheckRiskRules (at most once a day), but a pass that broke fails. */
 export async function runRiskRecheck(ctx: AppContext): Promise<TaskOutcome> {
   const now = Date.now();
   const last = ctx.store.getSetting<string>(RISK_RECHECK_KEY);

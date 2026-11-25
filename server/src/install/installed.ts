@@ -1,16 +1,16 @@
 // What is installed on this PC and how it matches the index (UI debate stage 3: shown only, nothing is run).
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, posix, resolve, sep } from 'node:path';
 import { extractSkillMeta } from '../analyze/frontmatter.ts';
 import { riskLevel, skillRiskFlags, type RiskFlag, type RiskLevel } from '../analyze/risk.ts';
 import { runClaude } from '../claude/cli.ts';
 import { SKILLS_CLI_VERSION } from '../config.ts';
-import type { Store } from '../db/store.ts';
+import type { SkillRow, Store } from '../db/store.ts';
 import { looksBinary } from '../util/http.ts';
-import { FOLD_CASE, pathKey, sameName } from '../util/paths.ts';
+import { FOLD_CASE, pathKey, pathWithin, sameName } from '../util/paths.ts';
 import { truncate } from '../util/sanitize.ts';
 import { isTextPath, MAX_FILE_BYTES } from '../util/textFiles.ts';
 import { skillTokens } from '../util/tokens.ts';
@@ -96,6 +96,24 @@ async function listFiles(dir: string, prefix = '', out: string[] = []): Promise<
   return out;
 }
 
+/**
+ * Whether a file of a skill folder was written well after the others: edited since it was copied in (R1-8). The skills
+ * CLI writes a folder's files within moments (on Windows the copy keeps the times of its fresh clone, as close), so a
+ * SKILL.md like the index's does not by itself say the folder is as installed. Not seen: an edit within `slackMs` of
+ * the copy, or one that keeps file times.
+ */
+export async function touchedAfterCopy(dir: string, slackMs = 60_000): Promise<boolean> {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const rel of await listFiles(dir)) {
+    const st = await lstat(join(dir, ...rel.split('/'))).catch(() => null);
+    if (!st?.isFile()) continue;
+    min = Math.min(min, st.mtimeMs);
+    max = Math.max(max, st.mtimeMs);
+  }
+  return max - min > slackMs;
+}
+
 /** As scan.ts orders a folder's files before an install: scripts first, then the rest in path order. */
 const SCRIPT_EXT = /\.(sh|bash|zsh|fish|py|js|mjs|cjs|ts|rb|pl|ps1|psm1|bat|cmd)$/i;
 
@@ -174,22 +192,20 @@ export function lockSkillId(e: Pick<LockEntry, 'source' | 'sourceType' | 'skillP
   return `gh:${e.source.toLowerCase()}:${dir === '.' ? '' : dir}`;
 }
 
-/** skills CLI lock files: `skills-lock.json` in a project, `~/.agents/.skill-lock.json` for the user. */
+/**
+ * skills CLI lock files: `skills-lock.json` in a project, `~/.agents/.skill-lock.json` for the user. Keyed by the
+ * folder the CLI made for each entry (skillFolderName of its name, already lower case: 'Web Guide' is web-guide, R1-6),
+ * looked up by folder name in any case where the file system ignores case, else as written (a folder of another case
+ * written by hand is not the CLI's).
+ */
 function readLock(file: string): Map<string, string> {
   const byFolder = new Map<string, string>();
   for (const e of readLockEntries(file) ?? []) {
     const id = lockSkillId(e);
-    if (id) byFolder.set(lockFolderKey(e.name), id);
+    if (id) byFolder.set(skillFolderName(e.name), id);
   }
   return byFolder;
 }
-
-/**
- * A lock entry's folder, as found by folder name (lock.get(lockFolderKey(folder))). Where case tells folders apart,
- * the folder the skills CLI made (skillFolderName), so that a folder of another case written by hand is not taken for
- * it; elsewhere any case, as before.
- */
-const lockFolderKey = (name: string) => (FOLD_CASE ? name.toLowerCase() : skillFolderName(name));
 
 /** The folder the skills CLI installs a skill into (its `sanitizeName`, the same in skills@1.7.4 and 1.7.6). */
 export function skillFolderName(name: string): string {
@@ -210,7 +226,20 @@ export type ScanOptions = {
  * CLI links an agent's folder to `~/.agents/skills`) is one row with every agent that reads it. `onlyFolder` limits
  * the scan to that folder.
  */
-export async function scanInstalledSkills(store: Store, scope: 'user' | 'project', projectPath: string | null, onlyFolder?: string, opts: ScanOptions = {}): Promise<InstalledSkill[]> {
+export function scanInstalledSkills(store: Store, scope: 'user' | 'project', projectPath: string | null, onlyFolder?: string, opts: ScanOptions = {}): Promise<InstalledSkill[]> {
+  return scan(store, scope, projectPath, onlyFolder, opts, true);
+}
+
+/**
+ * The index ids of a scope's installed skill folders, one per row of scanInstalledSkills and matched the same way
+ * (R1-5: the 설치됨 badges need nothing else): from SKILL.md alone, the files beside it neither listed nor read.
+ */
+export async function installedSkillIds(store: Store, scope: 'user' | 'project', projectPath: string | null, opts: ScanOptions = {}): Promise<string[]> {
+  return (await scan(store, scope, projectPath, undefined, opts, false)).flatMap((s) => (s.skillId ? [s.skillId] : []));
+}
+
+/** `full` false: rows holding little but the index id (installedSkillIds), which never leave this module. */
+async function scan(store: Store, scope: 'user' | 'project', projectPath: string | null, onlyFolder: string | undefined, opts: ScanOptions, full: boolean): Promise<InstalledSkill[]> {
   const home = opts.home ?? homedir();
   const root = scope === 'user' ? home : projectPath!;
   const lock = readLock(scope === 'user' ? join(home, '.agents', '.skill-lock.json') : join(root, 'skills-lock.json'));
@@ -246,7 +275,7 @@ export async function scanInstalledSkills(store: Store, scope: 'user' | 'project
         const id = (fromLock && store.getSkill(fromLock)?.id) || (log && store.getSkill(log.id) ? log.id : null);
         const ours = !!log && log.id === id;
         return { id: id || null, installedRisk: ours ? (log.risk as RiskLevel | null) : null, installedMd: ours ? log.md : null };
-      });
+      }, full);
       if (!hit) continue; // not a skill folder
       const quoted = /\s/.test(folder) ? `"${folder}"` : folder;
       const row: InstalledSkill = {
@@ -254,7 +283,8 @@ export async function scanInstalledSkills(store: Store, scope: 'user' | 'project
         scope,
         agents: agents.map(agentRef),
         removable: true,
-        removeCommand: `npx skills@${SKILLS_CLI_VERSION} remove ${quoted} ${agents.map((a) => `-a ${a.id}`).join(' ')} -y${scope === 'user' ? ' -g' : ''}`,
+        // run by hand (copied, exported): without -y, so the CLI asks there (D-5, D#410d; R1-11)
+        removeCommand: `npx skills@${SKILLS_CLI_VERSION} remove ${quoted} ${agents.map((a) => `-a ${a.id}`).join(' ')}${scope === 'user' ? ' -g' : ''}`,
       };
       byReal.set(real, row);
       out.push(row);
@@ -272,6 +302,7 @@ async function inspectSkill(
   path: string,
   folder: string,
   known: (name: string) => { id: string | null; installedRisk: RiskLevel | null; installedMd?: string | null },
+  full = true,
 ): Promise<Omit<InstalledSkill, 'scope' | 'removeCommand' | 'agents' | 'removable'> | null> {
   let raw: string;
   try {
@@ -283,6 +314,10 @@ async function inspectSkill(
   const hash = mdHash(raw);
   const { id, installedRisk, installedMd } = known(meta.name);
   const skillId = id ?? store.findSkillIdByMdSha(hash);
+  // R1-5: the id is all installedSkillIds reads; the other files are not listed or read and nothing is rated
+  if (!full) {
+    return { path, folder, name: meta.name, description: '', skillId, risk: { level: 'low', flags: [] }, fileFindings: [], installedRisk: null, change: 'unknown', drift: driftOf(store, undefined, hash, null, null), tokens: { perTurn: 0, onUse: null } };
+  }
   const indexed = skillId ? store.getSkill(skillId) : undefined;
   const files = await listFiles(path);
   const fileFindings = await localFileFindings(path, files);
@@ -347,6 +382,17 @@ const claudeRef: AgentRef = { id: CLAUDE_CODE, name: 'Claude Code' };
 export type PluginSkill = Omit<InstalledSkill, 'removeCommand'> & { plugin: { id: string; scope: string; enabled: boolean | null } };
 
 /**
+ * The folders a plugin declares skills in (`skills/` and plugin.json's `skills`), resolved, those inside the plugin
+ * only (R1-9): judged by spelling before anything is opened, since opening a UNC path (`\\host\share`, `//host/share`)
+ * makes Windows connect and sign in to that host. A link inside the plugin that leads to one is still opened (the
+ * realpath check after it then leaves it out).
+ */
+export function declaredSkillDirs(root: string, declared: unknown): string[] {
+  const paths = ['skills', ...(typeof declared === 'string' ? [declared] : Array.isArray(declared) ? declared.filter((p): p is string => typeof p === 'string') : [])];
+  return paths.map((p) => resolve(root, p)).filter((dir) => pathWithin(dir, root));
+}
+
+/**
  * The skills inside an installed plugin, read from its install folder (user report 2026-11-04: the 설치됨 screen
  * listed a plugin's skills only when the index knew them, folded away, so a project's skills looked incomplete).
  * Claude Code reads the plugin's `skills/` folder plus the `skills` path(s) of `.claude-plugin/plugin.json`; each
@@ -361,10 +407,8 @@ export async function scanPluginSkills(store: Store, plugin: { id: string; scope
   } catch {
     // no manifest: the default folder only
   }
-  const paths = ['skills', ...(typeof declared === 'string' ? [declared] : Array.isArray(declared) ? declared.filter((p): p is string => typeof p === 'string') : [])];
   const candidates: string[] = [];
-  for (const p of paths) {
-    const dir = resolve(root, p);
+  for (const dir of declaredSkillDirs(root, declared)) {
     if (existsSync(join(dir, 'SKILL.md'))) {
       candidates.push(dir);
       continue;
@@ -400,18 +444,9 @@ export type ExistingSkill = {
   name: string;
   /** true: this indexed skill again (a reinstall); false: another one; null: cannot tell (no SKILL.md, or not indexed). */
   same: boolean | null;
+  /** For the same skill: `changed` also when a file of the folder was edited after it was copied in (R1-8). */
   change: Change;
 };
-
-export async function existingSkillFolder(store: Store, skillId: string, skillName: string, scope: 'user' | 'project', projectPath: string | null): Promise<ExistingSkill | null> {
-  const folder = skillFolderName(skillName);
-  const path = join(scope === 'user' ? homedir() : projectPath!, '.claude', 'skills', folder);
-  if (!existsSync(path)) return null;
-  const [hit] = await scanInstalledSkills(store, scope, projectPath, folder, { agents: 'claude' });
-  if (!hit) return { path, name: folder, same: null, change: 'unknown' };
-  const same = hit.skillId == null ? null : hit.skillId === skillId;
-  return { path: hit.path, name: hit.name, same, change: same ? hit.change : 'unknown' };
-}
 
 export type InstalledPlugin = {
   id: string;
@@ -491,12 +526,23 @@ export function installedPluginEntries(home: string = homedir()): Array<{ id: st
 export { pathKey, pathWithin, sameName } from '../util/paths.ts';
 export const pluginCommitKey = (id: string, scope: string, projectPath: string | null) => `${id}|${scope}|${scope === 'user' ? '' : pathKey(projectPath ?? '')}`;
 
+/**
+ * The index rows a plugin install brings in: a registered plugin's own, or for a plugin of a repo's own marketplace
+ * (`pl@mk`, whose rows carry no plugin id) the skills whose install plan names it, as the plugin it installs or as
+ * one of the plugins that list the same folder (R3-1). `repo`: of that repo only (R1-4: a fork keeps the marketplace
+ * and plugin names).
+ */
+export function pluginSkillRows(store: Store, id: string, repo?: string | null): SkillRow[] {
+  if (store.getPlugin(id)) return store.listSkillsByPlugin(id);
+  const at = id.lastIndexOf('@');
+  const rows = at > 0 ? store.listSkillsByInstallPlugin(id.slice(at + 1), id.slice(0, at)) : [];
+  return repo ? rows.filter((s) => s.repo?.toLowerCase() === repo.toLowerCase()) : rows;
+}
+
 /** How a plugin install compares with the index: its skills' top risk and whether it came from the indexed commit. */
 /** The indexed skills a plugin install brought in (its own, or those whose install plan names it), for the 설치됨 screen. */
 export function pluginSkills(store: Store, id: string): Array<{ id: string; name: string; riskLevel: RiskLevel }> {
-  const at = id.lastIndexOf('@');
-  const rows = store.getPlugin(id) ? store.listSkillsByPlugin(id) : at > 0 ? store.listSkillsByInstallPlugin(id.slice(at + 1), id.slice(0, at)) : [];
-  return rows.map((s) => ({ id: s.id, name: s.name, riskLevel: (s.risk_level ?? 'low') as RiskLevel }));
+  return pluginSkillRows(store, id).map((s) => ({ id: s.id, name: s.name, riskLevel: (s.risk_level ?? 'low') as RiskLevel }));
 }
 
 /**
@@ -515,8 +561,7 @@ export function pluginIndexInfo(
   const plugin = store.getPlugin(id);
   if (!plugin) {
     // installed from a repo's own marketplace: known through the skills whose install plan points at it
-    const at = id.lastIndexOf('@');
-    const skills = at > 0 ? store.listSkillsByInstallPlugin(id.slice(at + 1), id.slice(0, at)) : [];
+    const skills = pluginSkillRows(store, id);
     return skills.length ? { indexed: true, topRisk: top(skills), change: 'unknown' } : { indexed: false, topRisk: null, change: 'unknown' };
   }
   const skills = store.listSkillsByPlugin(id);

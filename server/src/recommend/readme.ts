@@ -210,7 +210,7 @@ export function extractReadme(md: string, fallbackTitle: string): ReadmeInfo {
     const items = list.map(inlineText).filter(Boolean);
     if (items.length) {
       if (/feature|기능|특징/i.test(section) && out.features.length === 0) out.features = items.slice(0, CONFIG.maxFeatures);
-      else out.body.push(...items);
+      else for (const it of items) out.body.push(it); // no spread: ~130k items overflow the argument limit (Node)
     }
     list = [];
   };
@@ -327,6 +327,8 @@ export type RecommendResult = {
   skills: SkillMatch[];
   /** Similar skills left out because their repo or owner is hidden (F20); absent when none. */
   hiddenByPrefs?: number;
+  /** Added words that give no search word (too common or too short), lower-cased as sent; absent when none. */
+  ignoredExtra?: string[];
 };
 
 const ftsTerm = (t: string) => `"${t.replace(/"/g, '')}"`;
@@ -472,11 +474,20 @@ export function matchSkills(
 /** Project description files read when there is no README, in this order (project review 2026-11-02). */
 const MANIFESTS = ['package.json', 'pyproject.toml', 'Cargo.toml'];
 
-/** First `key = "value"` / `key = [ "a", "b" ]` of a TOML file; enough for a description and keywords. */
+/**
+ * First `key = "value"` / `key = [ "a", "b" ]` of a TOML file; enough for a description and keywords. `key` is
+ * only ever a literal (name, description, keywords), so it is not escaped. Line-bounded (D#4de9): no whitespace
+ * class that crosses a newline (`^\s*` ran over every following blank line, quadratic), and the array is closed
+ * with one indexOf instead of a pattern that rescans the rest of the file from each unclosed `[`.
+ */
 function tomlValue(text: string, key: string): string | string[] | null {
-  const m = text.match(new RegExp(`^\\s*${key}\\s*=\\s*(?:"([^"\\n]*)"|\\[([^\\]]*)\\])`, 'm'));
+  const m = text.match(new RegExp(`^[ \\t]*${key}[ \\t]*=[ \\t]*(?:"([^"\\n]*)"|(\\[))`, 'm'));
   if (!m) return null;
-  return m[1] ?? [...(m[2] ?? '').matchAll(/"([^"\n]*)"/g)].map((x) => x[1]);
+  if (m[1] != null) return m[1];
+  const open = m.index! + m[0].length;
+  const close = text.indexOf(']', open);
+  if (close < 0) return null;
+  return [...text.slice(open, close).matchAll(/"([^"\n]*)"/g)].map((x) => x[1]);
 }
 
 /**
@@ -489,7 +500,7 @@ export function manifestAsReadme(projectPath: string): { path: string; md: strin
     let text: string;
     try {
       if (statSync(path).size > CONFIG.maxReadmeBytes) continue;
-      text = readFileSync(path, 'utf8');
+      text = readFileSync(path, 'utf8').replace(/^\uFEFF/, ''); // a BOM (PowerShell 5.1, some editors) breaks JSON.parse
     } catch {
       continue;
     }
@@ -596,11 +607,20 @@ export function recommendForProject(
   // words only: the folder name shown as the title is not a keyword ("skill finder" made "finder" one)
   let keywords = termWeights(source.path ? info : { ...info, title: '' }).filter((k) => !off.has(k.term.toLowerCase()));
   const top = keywords[0]?.weight ?? CONFIG.weights.title;
+  const ignored: string[] = [];
   for (const word of opts.extra ?? []) {
-    for (const term of processTerm(word.trim()) ?? []) {
+    const w = word.trim().toLowerCase();
+    // an added word switched off on the page is left out like any other
+    if (off.has(w)) continue;
+    // as a whole first (an alias), else split like README text: "react-native" is react + native
+    const terms = processTerm(w) ?? w.split(SPLIT).flatMap((p) => processTerm(p) ?? []);
+    if (!terms.length) {
+      if (w) ignored.push(w);
+      continue;
+    }
+    for (const term of terms) {
       const key = stem(term);
-      // an added word switched off on the page is left out like any other
-      if (off.has(term.toLowerCase()) || off.has(word.trim().toLowerCase())) continue;
+      if (off.has(term.toLowerCase())) continue;
       if (!keywords.some((k) => k.key === key)) keywords = [{ key, term, weight: top }, ...keywords];
     }
   }
@@ -608,16 +628,29 @@ export function recommendForProject(
   // already are ("react" in both); a tag turned off on the page is left out.
   const offStack = new Set([...off].filter((t) => t.startsWith(STACK_EXCLUDE_PREFIX)).map((t) => t.slice(STACK_EXCLUDE_PREFIX.length)));
   const stackKeywords: Keyword[] = [];
+  const merged = new Set<Keyword>();
   for (const s of stack) {
     if (offStack.has(s.tag.toLowerCase())) continue;
     const words = stackTerms(s.tag);
     if (!words) continue;
     const weight = words.broad ? STACK_WEIGHT.broad : STACK_WEIGHT.tag;
     const same = keywords.find((k) => !k.alts && words.terms.some((t) => !t.includes(' ') && stem(t) === k.key));
-    if (same) same.weight += weight;
-    else stackKeywords.push({ key: `${STACK_EXCLUDE_PREFIX}${s.tag.toLowerCase()}`, term: s.tag, weight, alts: words.terms });
+    if (same) {
+      same.weight += weight;
+      merged.add(same);
+    } else stackKeywords.push({ key: `${STACK_EXCLUDE_PREFIX}${s.tag.toLowerCase()}`, term: s.tag, weight, alts: words.terms });
   }
-  const readmeKeywords = keywords.slice(0, CONFIG.maxQueryTerms - stackKeywords.length);
+  // a README word that is also a stack tag stays whatever its rank (cut, its tag would match nothing); only the
+  // other README words are trimmed, in their order. merged + stackKeywords <= the stack's tag cap, so <= 40 in all.
+  let room = CONFIG.maxQueryTerms - stackKeywords.length - merged.size;
+  const readmeKeywords: Keyword[] = [];
+  for (const k of keywords) {
+    if (merged.has(k)) readmeKeywords.push(k);
+    else if (room > 0) {
+      readmeKeywords.push(k);
+      room--;
+    }
+  }
   let hiddenByPrefs = 0;
   const skills = matchSkills(store, [...readmeKeywords, ...stackKeywords], weights, {
     owners: ownerFilter(store, { showHidden: opts.showHidden }),
@@ -631,5 +664,6 @@ export function recommendForProject(
     stack: stack.map((s) => (offStack.has(s.tag.toLowerCase()) ? { ...s, off: true } : s)),
     skills,
     ...(hiddenByPrefs ? { hiddenByPrefs } : {}),
+    ...(ignored.length ? { ignoredExtra: ignored } : {}),
   };
 }

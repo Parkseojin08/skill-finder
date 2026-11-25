@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { type FileInfo, TreeIndex } from '../src/discovery/tree.ts';
+import { type FileInfo, TreeIndex, treeIndexOf } from '../src/discovery/tree.ts';
 
 type Entry = { path: string; size?: number | null; sha?: string | null };
 
@@ -103,6 +103,18 @@ function prefixProbes(entries: Entry[]): string[] {
   }
   return [...out];
 }
+
+describe('treeIndexOf (점검 R1-9)', () => {
+  it('같은 트리 객체에는 색인을 한 번만 만들고, 내용이 같아도 다른 객체는 따로 만든다', () => {
+    const entries = [{ path: 'skills/a/SKILL.md', size: 3, sha: 'x' }, { path: 'README.md' }];
+    const one = { entries };
+    const two = { entries: [...entries] };
+    assert.equal(treeIndexOf(one), treeIndexOf(one));
+    assert.notEqual(treeIndexOf(two), treeIndexOf(one));
+    assert.deepEqual([...treeIndexOf(two).files], [...new TreeIndex(entries).files]);
+    assert.equal(treeIndexOf(one).hasDir('skills/a'), true);
+  });
+});
 
 describe('TreeIndex: 0.3.7 동작 그대로', () => {
   const cases: Record<string, Entry[]> = {

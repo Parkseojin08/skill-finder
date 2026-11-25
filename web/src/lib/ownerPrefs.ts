@@ -92,4 +92,7 @@ export function itemRepo(item: Pick<ResultItem, 'id' | 'sources'>): string | nul
   return null;
 }
 
-export const ownerOf = (repo: string | null | undefined): string | null => (repo ? (repo.split('/')[0]?.toLowerCase() ?? null) : null);
+/** Where the focus goes when the repository of the card at `i` is hidden: its place among the cards that stay. */
+export const placeWithoutRepo = (repos: Array<string | null>, i: number): number => repos.slice(0, i).filter((r) => r !== repos[i]).length;
+
+export const ownerOf =(repo: string | null | undefined): string | null => (repo ? (repo.split('/')[0]?.toLowerCase() ?? null) : null);

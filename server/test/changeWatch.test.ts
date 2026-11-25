@@ -212,10 +212,12 @@ describe('변화 알림 (F7)', () => {
 /** A context whose GitHub and indexer are stubbed: heads per repo, and which repos got indexed. */
 function stubWatch(ctx: AppContext, headOf: Record<string, string | null>) {
   const indexed: string[] = [];
+  const alsoDirs: Record<string, string[]> = {};
   ctx.github.resolveRef = async (repo: string) => (headOf[repo] ? { sha: headOf[repo]!, defaultBranch: null } : null);
   ctx.github.repoExists = async (repo: string) => (repo in headOf && headOf[repo] == null ? false : true);
-  ctx.indexer.indexRepo = async (repo: string, opts: { unchangedSince?: string | null } = {}) => {
+  ctx.indexer.indexRepo = async (repo: string, opts: { unchangedSince?: string | null; alsoDirs?: readonly string[] } = {}) => {
     indexed.push(repo);
+    alsoDirs[repo] = [...(opts.alsoDirs ?? [])].sort();
     const head = headOf[repo]!;
     if (opts.unchangedSince === head) return { skills: 0, sha: head, unchanged: true, removed: 0 };
     // the new commit: o/r's s changed and its t vanished (the row stays: installed); other skills are as they were
@@ -226,7 +228,8 @@ function stubWatch(ctx: AppContext, headOf: Record<string, string | null>) {
     }
     return { skills: 1, sha: head, unchanged: false, removed: 0 };
   };
-  return indexed;
+  // not enumerable: deepEqual(indexed, [...]) compares the repos only
+  return Object.defineProperty(indexed, 'alsoDirs', { value: alsoDirs, enumerable: false }) as string[] & { alsoDirs: typeof alsoDirs };
 }
 
 describe('저장소 HEAD 감시 (B3)', () => {
@@ -250,6 +253,7 @@ describe('저장소 HEAD 감시 (B3)', () => {
     const before = indexGeneration(ctx.store);
     const { counts } = await runRepoHeadWatch(ctx, { home });
     assert.deepEqual(indexed, ['o/r', 'f/v'], '설치됨 먼저, HEAD가 같은 저장소는 읽지 않음');
+    assert.deepEqual(indexed.alsoDirs['o/r'], ['s', 't'], '감시하는 폴더는 저장소 전체 목록이 빠뜨려도 읽는다');
     assert.equal(counts!.reindexed, 2);
     assert.equal(counts!.unchanged, 1);
     assert.equal(counts!.gone, 1);

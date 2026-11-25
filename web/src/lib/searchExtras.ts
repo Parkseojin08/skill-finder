@@ -93,6 +93,16 @@ export function toServerFacets(f: Facets): ServerFacets | null {
 export function sameFacets(a: Facets | null | undefined, b: Facets | null | undefined): boolean {
   return JSON.stringify(a ? toServerFacets(a) : null) === JSON.stringify(b ? toServerFacets(b) : null);
 }
+
+/**
+ * The star minimum a card is shown below only because "별 기준 없이" lifted it (`lifted`), for its warning chip; else
+ * undefined. Official and partner skills never had the minimum (D#243d, the server's rule), so they were on screen
+ * before the lift and get no chip.
+ */
+export function belowLiftedMinimum(it: Pick<ResultItem, 'stars' | 'trust'>, lifted: number | null): number | undefined {
+  if (lifted == null || it.trust === 'official' || it.trust === 'partner') return undefined;
+  return (it.stars ?? 0) < lifted ? lifted : undefined;
+}
 export type SearchResults = Extract<SearchEvent, { type: 'results' }> & SearchResultsExtra;
 
 // ── stage 2 (feature review 2026-11-04): F16 suggestions and recent searches, F17 browsing, F21 stack ────────────
@@ -180,6 +190,27 @@ export function browseQuery(v: BrowseView, page: number, risk: string, liftStars
     ...(showHidden ? { showHidden: '1' } : {}),
   };
 }
+
+/** GET /api/browse page size (the server's BROWSE_PAGE_SIZE in search/browse.ts; kept in step by hand). */
+export const BROWSE_PAGE_SIZE = 50;
+
+/**
+ * The pages "더 불러오기" reads: the next one, or, when cards on screen left since they were loaded (`kept` of the
+ * `loaded` stay: a repository was hidden, so the server's list lost them and the later cards moved up), the view
+ * again from its first page through the one that holds the next card. Those pages then replace the list.
+ */
+export function browseMorePages(loaded: number, kept: number, lastPage: number): number[] {
+  if (kept === loaded) return [lastPage + 1];
+  return Array.from({ length: Math.floor(kept / BROWSE_PAGE_SIZE) + 1 }, (_, i) => i + 1);
+}
+
+/**
+ * F20 chip: how many repositories are hidden, or 0 when only the card count is known (a browse answer has
+ * `hiddenByPrefs` but no `hiddenRepos`): the chip then counts results instead. `since`: the repositories hidden after
+ * these results came.
+ */
+export const hiddenRepoTotal = (final: { hiddenByPrefs?: number; hiddenRepos?: number } | null, since: number): number =>
+  final?.hiddenByPrefs && final.hiddenRepos == null ? 0 : (final?.hiddenRepos ?? 0) + since;
 
 /** F21: one technology the README recommendation found in the project's manifests; `off` when turned off. */
 export type StackTag = { tag: string; evidence: string[]; off?: boolean };

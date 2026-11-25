@@ -9,10 +9,10 @@ import { hookRows, lspRows, mcpRows, pluginRootPaths, type HookRow, type LspRow,
 import { maskSecrets } from './util/log.ts';
 import { isTextPath, MAX_FILE_BYTES } from './util/textFiles.ts';
 import { looksBinary } from './util/http.ts';
-import { discoverRepo, parseJsonObject, PLUGIN_JSON, type RepoDiscovery } from './discovery/classifyRepo.ts';
+import { discoverRepo, MARKETPLACE_JSON, parseJsonObject, parseMarketplace, PLUGIN_JSON, relativePluginEntries, type RepoDiscovery } from './discovery/classifyRepo.ts';
 import { genericAcceptor, type GenericAcceptor } from './discovery/genericRules.ts';
 import { discoverPluginSkills, type MarketplaceEntry } from './discovery/pluginRules.ts';
-import { basename, joinPath, resolveRel, skillMdPath, TreeIndex } from './discovery/tree.ts';
+import { basename, joinPath, resolveRel, skillMdPath, treeIndexOf, type TreeIndex } from './discovery/tree.ts';
 import type { PluginRow, SkillRow, Store } from './db/store.ts';
 import { textFileFlags } from './install/scan.ts';
 import { RepoUnreachableError } from './sources/gitTree.ts';
@@ -29,8 +29,14 @@ export type RepoInstallInfo = {
   mode: 'marketplace' | 'plugin' | 'generic';
   marketplaceName: string | null;
   marketplaceRepo: string;
+  /** The first plugin of the marketplace that lists the folder: the one the install plan installs. */
   pluginName: string | null;
   signals: PluginSignals | null;
+  /**
+   * Every plugin of the marketplace that lists the folder, when there are several (R3-1): `claude plugin install` of
+   * each brings it, so each one's install counts it. Absent for a folder one plugin lists (its row stays as it was).
+   */
+  pluginNames?: string[];
 };
 
 /**
@@ -320,6 +326,8 @@ export function flattenEvidence(found: Partial<Record<RiskFlag, FlagEvidence>>):
 type RepoSnapshot ={ tree: RepoTree; index: TreeIndex; read: (path: string) => Promise<string | null> };
 /** What single-skill lookups need from a repo: its tree, plugin layout, and the generic rules per folder. */
 type RepoLookup = { snap: RepoSnapshot; discovery: RepoDiscovery; generic: GenericAcceptor };
+/** The tree has a marketplace.json the discovery could not use (not a valid one; a failed download throws instead). */
+const marketplaceUnread = (l: RepoLookup) => l.discovery.marketplaceName == null && l.snap.index.hasFile(MARKETPLACE_JSON);
 
 export class Indexer {
   private readonly store: Store;
@@ -342,7 +350,7 @@ export class Indexer {
   private async snapshot(repo: string, sha: string | 'HEAD'): Promise<RepoSnapshot> {
     const tree = sha === 'HEAD' ? await this.github.getTreeAtHead(repo) : await this.github.getTree(repo, sha);
     sha = tree.sha;
-    const index = new TreeIndex(tree.entries);
+    const index = treeIndexOf(tree);
     const memo = new Map<string, Promise<string | null>>();
     // null only means "not there" (not in the tree, or a 404). A failed download throws, so a busy
     // GitHub is never mistaken for a missing SKILL.md (that used to drop real skills from results).
@@ -416,7 +424,33 @@ export class Indexer {
 
   private async readRunConfig(plugin: PluginRow): Promise<PluginRunConfig> {
     // the commit the risk check read, for an unpinned plugin too (its head may have moved since)
-    const { entry, sha, snap, root, manifest } = await this.openPlugin(plugin, plugin.sha ? undefined : (plugin.skills_indexed_sha ?? undefined));
+    return this.runConfigOf(await this.openPlugin(plugin, plugin.sha ? undefined : (plugin.skills_indexed_sha ?? undefined)));
+  }
+
+  /**
+   * What a plugin of the repo's own marketplace (`pl@mk`, no plugins row) runs once installed, read as a registered
+   * plugin's is (R3-2) at `sha`, the commit its skills were checked at: its entry and folder from that commit's
+   * marketplace.json, the folder the index lists its skills from. Throws when marketplace.json is not there or could
+   * not be read, or that marketplace does not list the plugin there. Cached as pluginRunConfig is.
+   */
+  async repoPluginRunConfig(repo: string, sha: string, marketplace: string, plugin: string): Promise<PluginRunConfig> {
+    const key = `own:${repo.toLowerCase()}:${plugin}@${marketplace}@${sha}`;
+    const hit = this.runConfigCache.get(key);
+    if (hit) return hit;
+    const value = (async () => {
+      // a reader of its own: the lookups' cache holds heads only, and this commit may not be the head any more
+      const snap = await this.snapshot(repo, sha);
+      const market = parseMarketplace((await snap.read(MARKETPLACE_JSON)) ?? '');
+      const found = market.name === marketplace ? relativePluginEntries(market, snap.index).find((e) => e.entry.name === plugin) : undefined;
+      if (!found) throw new Error(`${marketplace} 마켓플레이스에 ${plugin} 플러그인이 없습니다`);
+      return this.runConfigOf({ entry: found.entry, sha, snap, root: found.root, manifest: await this.readManifest(snap, found.root) });
+    })();
+    this.runConfigCache.set(key, value); // a failure is dropped by the cache
+    return value;
+  }
+
+  /** The run configuration of a plugin folder `root` at commit `sha`, from its entry, plugin.json and files. */
+  private async runConfigOf({ entry, sha, snap, root, manifest }: { entry: MarketplaceEntry; sha: string; snap: RepoSnapshot; root: string; manifest: Record<string, unknown> | null }): Promise<PluginRunConfig> {
     const items: RunConfigItem[] = [];
     const table: RunConfigTable = { hooks: [], mcp: [], lsp: [], docs: { commands: 0, agents: 0, scripts: 0 } };
     /** Command lines of hooks, MCP servers and monitors: the scripts they run are checked below. */
@@ -436,7 +470,9 @@ export class Indexer {
     const readFile = async (kind: RunConfigItem['kind'], rel: string) => {
       const path = resolveRel(root, rel);
       if (path == null) return;
-      const text = await snap.read(path).catch(() => null);
+      // null = not there. A failed download fails the whole check (it is not cached, and the install asks for the
+      // "could not check" tick): swallowed, a hooks file GitHub throttled looked like a plugin without hooks.
+      const text = await snap.read(path);
       if (text != null) show(kind, path, text);
     };
     // a component field is inline config, or a path (or paths) to it inside the plugin
@@ -462,11 +498,11 @@ export class Indexer {
     await fromField('lsp', manifest?.lspServers, `${manifestPath} lspServers`);
     await fromField('lsp', entry.lspServers, 'marketplace.json lspServers');
 
-    /** A text file of the plugin, up to MAX_FILE_BYTES; null when it is not there, too large, binary or unreadable. */
+    /** A text file of the plugin, up to MAX_FILE_BYTES; null when it is not there, too large or binary. A failed download throws. */
     const readText = async (path: string) => {
       const info = snap.index.files.get(path);
       if (!info || !isTextPath(path) || (info.size != null && info.size > MAX_FILE_BYTES)) return null;
-      const text = await snap.read(path).catch(() => null);
+      const text = await snap.read(path);
       return text == null || text.length > MAX_FILE_BYTES || looksBinary(text) ? null : text;
     };
     // Scripts the hooks (and MCP servers, monitors) run from the plugin: the same text rules as their commands.
@@ -624,6 +660,13 @@ export class Indexer {
     return null;
   }
 
+  /** A repo at a commit (or its default branch head) for single-skill lookups: its tree, plugin layout and generic rules. */
+  private async buildLookup(repo: string, sha: string | 'HEAD'): Promise<RepoLookup> {
+    const snap = await this.snapshot(repo, sha);
+    const discovery = await discoverRepo(snap.index, snap.read, genericValidator, { genericSkills: false });
+    return { snap, discovery, generic: genericAcceptor(snap.index, snap.read, genericValidator) };
+  }
+
   /**
    * A repo at its default branch head, prepared for single-skill lookups; memoized for 10 minutes.
    * Plugin layouts come from the manifests; generic folders are judged one at a time on demand.
@@ -632,15 +675,38 @@ export class Indexer {
     const key = repo.toLowerCase();
     let p = this.discoveryCache.get(key);
     if (!p) {
-      p = (async () => {
-        void this.github.getRepoMeta(repo).catch(() => null); // needed for the row's last commit; fetch alongside the tree
-        const snap = await this.snapshot(repo, 'HEAD');
-        const discovery = await discoverRepo(snap.index, snap.read, genericValidator, { genericSkills: false });
-        return { snap, discovery, generic: genericAcceptor(snap.index, snap.read, genericValidator) };
-      })();
+      void this.github.getRepoMeta(repo).catch(() => null); // needed for the row's last commit; fetch alongside the tree
+      p = this.buildLookup(repo, 'HEAD');
       this.discoveryCache.set(key, p);
     }
     return p;
+  }
+
+  /**
+   * The repo at `sha`, which must be its default branch head as `git ls-remote` just told it (the install recheck,
+   * B6): the search's lookup when it is of that commit (R2-3: nothing downloaded again), else read once and kept as
+   * the head's, which it is. One whose marketplace.json was not a valid one is read again (see repoPluginDirsAt).
+   */
+  private async lookupAtHead(repo: string, sha: string): Promise<RepoLookup> {
+    const key = repo.toLowerCase();
+    const hit = await this.discoveryCache.get(key)?.catch(() => undefined);
+    if (hit?.snap.tree.sha === sha && !marketplaceUnread(hit)) return hit;
+    const p = this.buildLookup(repo, sha);
+    this.discoveryCache.set(key, p);
+    return p;
+  }
+
+  /**
+   * The skill folders a plugin of the repo's own marketplace lists at its head `sha` (what `claude plugin install`
+   * brings, R2-2); null when that marketplace does not list it there. Throws when marketplace.json is there but is
+   * not a valid one: discoverRepo takes that for a repo without one, which is not "no longer listed".
+   */
+  async repoPluginDirsAt(repo: string, sha: string, marketplace: string, plugin: string): Promise<string[] | null> {
+    const lookup = await this.lookupAtHead(repo, sha);
+    if (marketplaceUnread(lookup)) throw new Error(`${repo}의 marketplace.json을 읽지 못했습니다`);
+    if (lookup.discovery.marketplaceName !== marketplace) return null;
+    const listed = lookup.discovery.plugins.find((p) => p.name === plugin);
+    return listed ? [...new Set(listed.skillDirs)] : null;
   }
 
   private async rowFromDiscovery(repo: string, snap: RepoSnapshot, discovery: RepoDiscovery, dirPath: string, raw: string): Promise<SkillRow> {
@@ -659,13 +725,16 @@ export class Indexer {
     dirPath: string,
     raw: string,
   ): Promise<{ row: SkillRow; text: string } | { existing: SkillRow }> {
-    const plugin = discovery.plugins.find((p) => p.skillDirs.includes(dirPath)) ?? null;
+    const listing = discovery.plugins.filter((p) => p.skillDirs.includes(dirPath));
+    const plugin = listing[0] ?? null;
+    const names = [...new Set(listing.map((p) => p.name).filter(Boolean))];
     const install: RepoInstallInfo = {
       mode: discovery.mode,
       marketplaceName: discovery.marketplaceName,
       marketplaceRepo: repo,
       pluginName: plugin?.name || null,
       signals: plugin?.signals ?? null,
+      ...(names.length > 1 ? { pluginNames: names } : {}),
     };
     const pluginRootDep = /\$\{?CLAUDE_PLUGIN_ROOT\}?/.test(raw);
     const viaPlugin = pluginRootDep && !!discovery.marketplaceName && !!plugin?.name;
@@ -761,8 +830,11 @@ export class Indexer {
    *   transaction 4.9ms, and a big repo no longer holds the event loop while it is written).
    * - After an index without failures, GitHub rows whose SKILL.md is no longer in the repo are deleted
    *   (rows an install was logged for stay).
+   * - `alsoDirs`: folders read too although the whole-repo list passed them over (its caps, its stricter same-name
+   *   rule, plugin folders only in a marketplace layout), by the single lookup's rule: the head watch keeps its
+   *   installed and starred rows current this way, so a row left behind really is gone or no longer installable.
    */
-  async indexRepo(repo: string, opts: { unchangedSince?: string | null } = {}): Promise<RepoIndexResult> {
+  async indexRepo(repo: string, opts: { unchangedSince?: string | null; alsoDirs?: readonly string[] } = {}): Promise<RepoIndexResult> {
     const head = await this.github.resolveRef(repo, null);
     if (!head) throw new Error(`저장소를 찾을 수 없습니다: ${repo}`);
     if (opts.unchangedSince && head.sha === opts.unchangedSince) return { skills: 0, sha: head.sha, unchanged: true, removed: 0 };
@@ -771,12 +843,16 @@ export class Indexer {
       return { skills: 0, sha: snap.tree.sha, unchanged: false, removed: this.removeVanished(repo, snap.index) };
     }
     const discovery = await discoverRepo(snap.index, snap.read, genericValidator);
-    const found: Array<{ dir: string; raw: string | null }> = [
+    const found: Array<{ dir: string; raw: string | null; accept?: boolean }> = [
       ...discovery.generic.map((g) => ({ dir: g.dirPath, raw: g.raw as string | null })),
       ...[...new Set(discovery.plugins.flatMap((p) => p.skillDirs))].map((dir) => ({ dir, raw: null })),
     ].slice(0, 500);
-    const built = await pool(found, 8, async ({ dir, raw }) => {
-      const text = raw ?? (await snap.read(skillMdPath(dir)));
+    const listed = new Set(found.map((f) => f.dir));
+    const extra = [...new Set(opts.alsoDirs ?? [])].filter((dir) => !listed.has(dir) && snap.index.hasFile(skillMdPath(dir)));
+    const lookup: RepoLookup | null = extra.length ? { snap, discovery, generic: genericAcceptor(snap.index, snap.read, genericValidator) } : null;
+    for (const dir of extra) found.push({ dir, raw: null, accept: true });
+    const built = await pool(found, 8, async ({ dir, raw, accept }) => {
+      const text = raw ?? (accept && lookup ? await this.acceptDir(lookup, dir) : await snap.read(skillMdPath(dir)));
       return text == null ? null : this.buildFromDiscovery(repo, snap, discovery, dir, text);
     });
     const writes = built.flatMap((b) => (b?.ok && b.value && 'row' in b.value ? [b.value] : []));
@@ -834,22 +910,33 @@ export class Indexer {
   }
 
   /**
-   * One generic skill read again at `sha` (the skills CLI install recheck, B6: a skill it cannot pin is installed
-   * from the head, so the head is checked first). Returns the row now stored, or null when the folder is no longer
-   * an installable skill there. A marketplace-indexed row for the same folder is left as it is.
+   * Skill folders read again at the repo's head `sha` (the install recheck, B6: a skill the skills CLI cannot pin, or
+   * a plugin of the repo's own marketplace, is installed from the head), all from one snapshot (R2-3: one tree, one
+   * marketplace.json and its plugin.json files, then each SKILL.md). Per folder: the row now stored, a
+   * marketplace-indexed row there as it is, or null when the folder is no longer an installable skill there. A file
+   * that could not be read throws before anything is written, so no plugin is left half at the new commit.
    */
-  async indexSkillAt(repo: string, dirPath: string, sha: string): Promise<SkillRow | null> {
-    const snap = await this.snapshot(repo, sha);
-    const discovery = await discoverRepo(snap.index, snap.read, genericValidator, { genericSkills: false });
-    const lookup: RepoLookup = { snap, discovery, generic: genericAcceptor(snap.index, snap.read, genericValidator) };
-    const raw = await this.acceptDir(lookup, dirPath);
-    return raw == null ? null : this.rowFromDiscovery(repo, snap, discovery, dirPath, raw);
+  async indexSkillsAt(repo: string, sha: string, dirs: readonly string[]): Promise<Array<SkillRow | null>> {
+    if (!dirs.length) return [];
+    const lookup = await this.lookupAtHead(repo, sha);
+    const built = await pool(dirs, 8, async (dir) => {
+      const raw = await this.acceptDir(lookup, dir);
+      return raw == null ? null : this.buildFromDiscovery(repo, lookup.snap, lookup.discovery, dir, raw);
+    });
+    const values = built.map((b) => {
+      if (!b?.ok) throw b ? b.error : new Error('다시 읽지 못했습니다');
+      return b.value;
+    });
+    this.store.transaction(() => {
+      for (const v of values) if (v && 'row' in v) writeSkillRow(this.store, v.row, v.text);
+    });
+    return values.map((v) => (v == null ? null : 'existing' in v ? v.existing : (this.store.getSkill(v.row.id) ?? null)));
   }
 
   /** Fresh tree for a stored skill (detail view file listing / file reads). */
   async treeFor(skill: SkillRow): Promise<TreeIndex | null> {
     if (!skill.repo || !skill.ref) return null;
     const tree = await this.github.getTree(skill.repo, skill.ref);
-    return new TreeIndex(tree.entries);
+    return treeIndexOf(tree);
   }
 }

@@ -4,7 +4,7 @@ import { Router } from 'express';
 import { RISK_ORDER, type RiskLevel } from '../analyze/risk.ts';
 import type { AppContext } from '../context.ts';
 import type { SkillRow, Store } from '../db/store.ts';
-import { ownerFilter } from '../prefs/ownerPrefs.ts';
+import { ownerFilter, type OwnerFilter } from '../prefs/ownerPrefs.ts';
 import { CONFIG as README_CONFIG, matchSkills, processTerm, type Keyword } from '../recommend/readme.ts';
 import { freshInstalls, freshness, popularity, stem, totalScore, TRUST_SCORE, trustTier } from '../search/rank.ts';
 import { buildResultItem, githubSource, marketplaceSource, storeLookup, type ResultItem } from '../search/result.ts';
@@ -121,8 +121,14 @@ export function findSimilar(store: Store, id: string, settings: Pick<Settings, '
     skill.plugin_id ? row.plugin_id === skill.plugin_id : !!skill.repo && !!row.repo && row.repo.toLowerCase() === skill.repo.toLowerCase();
 
   const owners = ownerFilter(store);
+  const ownRepo = skill.repo?.toLowerCase() ?? null;
+  // hidden repos leave inside matchSkills, before one-copy-per-name and the floor (a hidden copy that won its name
+  // took the visible copy with it); this skill's own repo stays: its siblings keep the similar-first order, and the
+  // skill itself stays the floor's measure
+  const alternatives: OwnerFilter =
+    ownRepo && owners.hidden(ownRepo) ? { ...owners, hidden: (repo) => !!repo && repo.toLowerCase() !== ownRepo && owners.hidden(repo) } : owners;
   const similarSiblings = new Map<string, SimilarEntry>();
-  for (const m of keywords.length ? matchSkills(store, keywords, settings.weights) : []) {
+  for (const m of keywords.length ? matchSkills(store, keywords, settings.weights, { owners: alternatives }) : []) {
     if (m.item.id === skill.id) continue;
     const row = store.getSkill(m.item.id);
     if (!row || (row.skill_md_sha256 && row.skill_md_sha256 === skill.skill_md_sha256)) continue;

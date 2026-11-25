@@ -247,6 +247,62 @@ describe('F17 둘러보기', () => {
     assert.deepEqual(names({ section: 'list', owner: 'tiny', minStars: 0 }), ['mocha-runner']);
   });
 
+  it('플러그인 목록의 숨긴 수는 플러그인마다 하나: 제한을 풀면 늘어나는 카드 수 (R2-1)', () => {
+    const ctx = sample();
+    const pid = { origin: 'plugin' as const };
+    // two high-risk skills of a plugin whose card is already shown through its other skills
+    for (const n of ['risky-a', 'risky-b']) ctx.store.setSkillRiskLevel(addSkill(ctx, 'partner/testkit', n, n, `Testkit ${n} helper.`, { ...pid, pluginId: 'testkit@claude-plugins-official' }), 'high');
+    // a plugin that is high risk in full, and the same two SKILL.md files in another marketplace's plugin: one card
+    plugin(ctx, 'danger@claude-plugins-official', 'claude-plugins-official', 'partner/danger');
+    plugin(ctx, 'danger@other-market', 'other-market', 'other/danger');
+    for (const [repo, pluginId] of [['partner/danger', 'danger@claude-plugins-official'], ['other/danger', 'danger@other-market']]) {
+      for (const n of ['wipe-disk', 'curl-pipe']) ctx.store.setSkillRiskLevel(addSkill(ctx, repo, n, n, `Danger ${n} script.`, { ...pid, pluginId }), 'high');
+    }
+    stars(ctx, 'other/danger', 5_000);
+    // a community plugin under the star minimum
+    plugin(ctx, 'tiny@community-market', 'community-market', 'tinyco/kit');
+    for (const n of ['tiny-one', 'tiny-two']) addSkill(ctx, 'tinyco/kit', n, n, `Tiny ${n} skill.`, { ...pid, pluginId: 'tiny@community-market' });
+    stars(ctx, 'tinyco/kit', 3);
+    const list = (q: Partial<Parameters<typeof browse>[1]> = {}) => browse(ctx.store, { section: 'plugins', ...q } as Parameters<typeof browse>[1]) as BrowseList;
+    const limited = list();
+    assert.equal(limited.total, 1);
+    assert.equal(limited.hiddenHighRisk, 1, '보이는 testkit의 스킬과 다른 마켓플레이스 사본은 세지 않음');
+    assert.equal(list({ maxRisk: 'high' }).total - limited.total, limited.hiddenHighRisk, "'보기'가 더하는 카드 수");
+    assert.equal(limited.hiddenLowStars + limited.hiddenUnknownStars, 1);
+    assert.equal(list({ minStars: 0 }).total - limited.total, limited.hiddenLowStars + limited.hiddenUnknownStars);
+  });
+
+  it('목록의 조건은 사본마다 본다: 대표 사본이 다른 곳에 있어도 그 저장소·마켓플레이스·컬렉션 목록에 나온다 (R1-1)', () => {
+    const ctx = sample();
+    // the same pdf SKILL.md also ships as an official marketplace plugin: official and a plugin, so it represents the card
+    plugin(ctx, 'pdf@claude-plugins-official', 'claude-plugins-official', 'anthropics/claude-plugins-official');
+    addSkill(ctx, 'anthropics/claude-plugins-official', 'plugins/pdf', 'pdf', 'Extract tables from PDF documents.', { origin: 'plugin', pluginId: 'pdf@claude-plugins-official' });
+    const list = (q: Parameters<typeof browse>[1]) => browse(ctx.store, q) as BrowseList;
+    const anthropic = list({ section: 'anthropic' });
+    assert.deepEqual(anthropic.items.map((i) => i.id), ['gh:anthropics/skills:skills/pdf'], '컬렉션 사본으로 보여 준다');
+    const o = browse(ctx.store, { section: 'overview' }) as BrowseOverview;
+    assert.equal(o.anthropic, 1);
+    assert.equal(o.anthropic, anthropic.total);
+    assert.equal(o.total, 4, '카드는 그대로 SKILL.md마다 한 장');
+    assert.equal(o.trust.find((t) => t.key === 'official')?.count, 1, '공식 사본이 둘이어도 한 번');
+    // each tile says what its list holds
+    for (const t of o.trust) assert.equal(t.count, list({ section: 'list', trust: t.key }).total, t.key);
+    const official = o.marketplaces.find((m) => m.name === 'claude-plugins-official');
+    assert.equal(official?.count, 3);
+    for (const m of o.marketplaces) assert.equal(m.count, list({ section: 'list', marketplace: m.name }).total, m.name);
+    for (const c of o.categories) assert.equal(c.count, list({ section: 'list', cat: c.key }).total, c.key);
+    assert.equal(o.plugins, list({ section: 'plugins' }).total);
+    // a repo's list shows its own copy, with that copy's downloads
+    const fork = list({ section: 'list', repo: 'fork/tests', minStars: 0 });
+    assert.deepEqual(fork.items.map((i) => [i.id, i.installs]), [['gh:fork/tests:jest', 100]]);
+    // under the star minimum that copy is what the list hides, though another repo's copy is visible
+    const limited = list({ section: 'list', repo: 'fork/tests' });
+    assert.equal(limited.total, 0);
+    assert.equal(limited.hiddenLowStars, 1);
+    // the lists that hold both copies still add their downloads
+    assert.equal(list({ section: 'list', cat: 'testing', minStars: 0 }).items.find((i) => i.name === 'jest-helper')?.installs, 600);
+  });
+
   it('페이지는 50개씩', () => {
     const ctx = newCtx(0);
     for (let i = 0; i < 120; i++) addSkill(ctx, `o/r${i}`, 's', `lint-${String(i).padStart(3, '0')}`, 'Lint and review code.');
@@ -371,6 +427,46 @@ describe('F21 기술 스택 감지', () => {
     const off = recommendForProject(ctx.store, dir, DEFAULT_SETTINGS.weights, { exclude: ['stack:next.js'] });
     assert.ok(!off.skills.some((m) => m.item.name === 'app-router-guide'));
     assert.equal(off.stack.find((s) => s.tag === 'Next.js')?.off, true);
+  });
+
+  it('pyproject 배열 안의 extras("uvicorn[standard]")·줄 끝 주석이 배열을 닫지 않는다 (점검 R1-2)', () => {
+    const dir = project({
+      'pyproject.toml': [
+        '[project]',
+        'dependencies = [',
+        '  "fastapi",  # see [docs]',
+        '  "uvicorn[standard]>=0.30",',
+        '  "sqlalchemy",',
+        "  'celery[redis]',",
+        '  "redis",',
+        ']',
+        '[project.optional-dependencies]',
+        'dev = ["pytest[cov]", "ruff"]',
+        '[tool.poetry.dependencies]',
+        'django = "^5"',
+        '',
+      ].join('\n'),
+      'one/pyproject.toml': '[project]\ndependencies = ["psycopg[binary]", "pandas"]\n[tool.poetry.dependencies]\nflask = "^3"\n',
+    });
+    const tags = detectStack(dir).map((t) => t.tag);
+    for (const t of ['FastAPI', 'SQLAlchemy', 'Celery', 'Redis', 'pytest', 'Ruff', 'Django', 'pandas', 'Flask']) assert.ok(tags.includes(t), `${t} 없음: ${tags.join(', ')}`);
+  });
+
+  it('README 단어와 합쳐진 스택 태그는 순위가 낮아도 40개 상한에서 잘리지 않는다 (점검 R1-3)', () => {
+    const ctx = newCtx(0);
+    addSkill(ctx, 'o/r', 'rp', 'react-patterns', 'Patterns for React components and hooks.');
+    const filler = Array.from({ length: 37 }, (_, i) => `kw${i}q`);
+    const dir = project({
+      // react once, after 37 words that each appear three times: rank 39 of 39 README words
+      'README.md': `# Board\n\n${[...filler, ...filler, ...filler].join(' ')} react.\n`,
+      'package.json': JSON.stringify({ dependencies: { react: '19', next: '15', prisma: '6', zod: '3', vite: '6', tailwindcss: '4' } }),
+    });
+    const r = recommendForProject(ctx.store, dir, DEFAULT_SETTINGS.weights);
+    assert.ok(r.stack.some((s) => s.tag === 'React' && !s.off));
+    const hit = r.skills.find((m) => m.item.name === 'react-patterns');
+    assert.ok(hit, r.skills.map((m) => m.item.name).join(','));
+    assert.ok(hit.matchedTerms.includes('react'), hit.matchedTerms.join(','));
+    assert.ok(r.keywords.length <= 10);
   });
 
   it('README·설명 파일이 없어도 스택만으로 추천한다', () => {

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { run } from '../util/proc.ts';
 
@@ -107,4 +107,25 @@ export async function gitTree(
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+/**
+ * Removes the work folders gitTree left behind when the app ended in the middle of a fetch (its `finally` never ran);
+ * returns how many went. Only folders named as gitTree names them and older than any fetch still running (a git step
+ * times out at 90 s): another server on the same data folder may be fetching right now. Never rejects.
+ */
+export async function sweepGitWork(workRoot: string, olderThanMs = 10 * 60 * 1000): Promise<number> {
+  let removed = 0;
+  for (const name of await readdir(workRoot).catch(() => [] as string[])) {
+    if (!/^[0-9a-f]{10}-[0-9a-f]{6}$/.test(name)) continue;
+    const dir = join(workRoot, name);
+    const st = await stat(dir).catch(() => null);
+    if (!st?.isDirectory() || Date.now() - st.mtimeMs < olderThanMs) continue;
+    // a git that outlived the app may still hold files open: left for the next start
+    await rm(dir, { recursive: true, force: true }).then(
+      () => removed++,
+      () => {},
+    );
+  }
+  return removed;
 }

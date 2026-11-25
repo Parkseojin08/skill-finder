@@ -91,8 +91,9 @@ export function writeSeedFile(dbPath: string, outPath: string): SeedCounts & { b
 
 /**
  * Puts the seed at `path` into a database with no plugins and no skills yet (a new install); does nothing otherwise
- * or without the file. Marketplaces whose repo differs from the seed's are left to the sync. Star counts are dated
- * when the seed was made, so searches stop trusting them a week after the release as they would any other count.
+ * or without the file. Marketplaces whose repo differs from the seed's are left to the sync. Star counts and
+ * download counts are dated no later than when the seed was made, so searches stop trusting them as long after the
+ * release as they would any other count (stars a week, downloads 30 days).
  */
 export function importSeed(store: Store, path: string): SeedCounts | null {
   if (!existsSync(path) || store.countPlugins() > 0 || store.countSkills() > 0) return null;
@@ -103,10 +104,12 @@ export function importSeed(store: Store, path: string): SeedCounts | null {
   const names = new Set(marketplaces.map((m) => m.name));
   const plugins = new Map(seed.plugins.filter((p) => names.has(p.marketplace)).map((p) => [p.id, p]));
   const skills = seed.skills.filter((s) => s.plugin_id && plugins.has(s.plugin_id));
-  // never later than the counts themselves (the building PC refreshes them every 6 hours)
+  // never later than the counts themselves (the building PC refreshes stars every 6 hours; download counts are seen
+  // by its searches): a count keeps the time it was seen at, capped at the seed's
   const madeAt = seed.createdAt;
-  // the stage-3 columns the store's upserts leave alone (B8 signature and group, B9 blob and fingerprint, F5 source)
-  const skillExtras = store.db.prepare('UPDATE skills SET minhash = ?, cluster_id = ?, skill_md_blob = ? WHERE id = ?');
+  // the stage-3 columns the store's upserts leave alone (B8 signature and group, B9 blob and fingerprint, F5 source),
+  // and when the download count was seen (upsertSkill dates it now)
+  const skillExtras = store.db.prepare('UPDATE skills SET minhash = ?, cluster_id = ?, skill_md_blob = ?, installs_at = ? WHERE id = ?');
   const pluginExtras = store.db.prepare('UPDATE plugins SET tree_fingerprint = ? WHERE id = ?');
   const repoExtras = store.db.prepare('UPDATE repos SET created_at = ?, owner_type = ?, parent = ?, gone_at = ? WHERE full_name = ?');
   const str = (v: unknown) => (typeof v === 'string' ? v : null);
@@ -120,7 +123,9 @@ export function importSeed(store: Store, path: string): SeedCounts | null {
     }
     for (const { minhash, ...s } of skills) {
       store.upsertSkill(s, pluginFtsText(plugins.get(s.plugin_id!)!));
-      skillExtras.run(fromBase64(minhash), str(s.cluster_id), str(s.skill_md_blob), s.id);
+      // not dressed up as seen at import: searches stop ranking by a count 30 days after it was seen (U4)
+      const seenAt = s.installs == null ? null : typeof s.installs_at === 'string' && s.installs_at < madeAt ? s.installs_at : madeAt;
+      skillExtras.run(fromBase64(minhash), str(s.cluster_id), str(s.skill_md_blob), seenAt, s.id);
     }
     for (const r of seed.repos) {
       store.upsertRepo({ ...r, fetched_at: r.fetched_at && r.fetched_at < madeAt ? r.fetched_at : madeAt });

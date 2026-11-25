@@ -16,7 +16,7 @@ import { buildSteps, installAgents, installLocation, planInstall, type InstallSc
 import { isProjectDir } from '../install/validate.ts';
 import { bumpIndexGeneration } from '../search/indexGeneration.ts';
 import { freshness, TRUST_SCORE, trustTier } from '../search/rank.ts';
-import { githubSource, marketplaceSource, treeUrl } from '../search/result.ts';
+import { githubSource, marketplaceSource, storeLookup, treeUrl } from '../search/result.ts';
 import { getSettings } from '../settings.ts';
 import { looksBinary } from '../util/http.ts';
 import { sanitizeText } from '../util/sanitize.ts';
@@ -83,8 +83,7 @@ export function skillsRouter(ctx: AppContext): Router {
     const meta = viewMeta(req.query);
     if (getSettings(store).searchLog && meta?.sid) store.logEvent('view', skill.id, typeof req.query.q === 'string' ? req.query.q.slice(0, 300) : null, meta);
     const plugin = skill.plugin_id ? (store.getPlugin(skill.plugin_id) ?? null) : null;
-    const marketplace = plugin ? (store.getMarketplace(plugin.marketplace) ?? null) : null;
-    const plan = planInstall(skill, plugin, marketplace);
+    const plan = planInstall(skill, plugin, storeLookup(store));
     const files = (skill.files_json ? JSON.parse(skill.files_json) : { files: [], total: 0 }) as StoredFiles;
 
     let skillMd: string | null = null;
@@ -292,7 +291,7 @@ export function skillsRouter(ctx: AppContext): Router {
       return;
     }
     const plugin = skill.plugin_id ? (store.getPlugin(skill.plugin_id) ?? null) : null;
-    const plan = planInstall(skill, plugin, plugin ? (store.getMarketplace(plugin.marketplace) ?? null) : null);
+    const plan = planInstall(skill, plugin, storeLookup(store));
     try {
       res.json(await runInstallScan(ctx, skill, plan));
     } catch (err) {
@@ -310,7 +309,7 @@ export function skillsRouter(ctx: AppContext): Router {
       return;
     }
     const plugin = skill.plugin_id ? (store.getPlugin(skill.plugin_id) ?? null) : null;
-    const plan = planInstall(skill, plugin, plugin ? (store.getMarketplace(plugin.marketplace) ?? null) : null);
+    const plan = planInstall(skill, plugin, storeLookup(store));
     if (!plan.scopes.includes(scope)) {
       res.json({ plan, steps: [], location: '', error: plan.method === 'manual-only' ? plan.reason : '이 방식에서 지원하지 않는 범위입니다' });
       return;

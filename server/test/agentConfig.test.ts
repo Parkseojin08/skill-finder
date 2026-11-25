@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import express from 'express';
 import { maskArgs, maskLine, unpinnedRunner, urlHost } from '../src/agentConfig/commands.ts';
-import { CONFIG_MAX_BYTES, CONFIG_MAX_LINES, permNote, readAgentConfig, type AgentConfig } from '../src/agentConfig/read.ts';
+import { CONFIG_MAX_BYTES, CONFIG_MAX_LINES, permNote, pluginPath, readAgentConfig, type AgentConfig } from '../src/agentConfig/read.ts';
 import { parseToml, TomlError } from '../src/agentConfig/toml.ts';
 import { createContext } from '../src/bootstrap.ts';
 import type { AppConfig } from '../src/config.ts';
@@ -169,6 +169,30 @@ describe('명령 줄: 버전 고정 안 됨·비밀 가리기', () => {
     assert.equal(maskArgs(['https://h.io/sse?x=1&access_token=k1&y=2'])[0], 'https://h.io/sse?x=1&access_token=[가림]&y=2');
     assert.equal(maskArgs(['ghp_' + 'a'.repeat(36)])[0], '[가림]');
     assert.equal(maskLine('run --password  hunter2 now'), 'run --password  [가림] now');
+    // a URL's password, a header's value, curl -u, a KEY= after a space in one arg
+    assert.equal(maskArgs(['-y', '@modelcontextprotocol/server-postgres', 'postgresql://admin:Sup3rS3cret@db.example.com:5432/app'])[2], 'postgresql://admin:[가림]@db.example.com:5432/app');
+    assert.deepEqual(maskArgs(['--header', 'X-API-Key: sk_live_abcdef123456']), ['--header', 'X-API-Key: [가림]']);
+    assert.equal(maskArgs(['--header', 'Authorization: Basic dXNlcjpwYXNzd29yZA=='])[1], 'Authorization: [가림]');
+    assert.deepEqual(maskArgs(['-H', 'X-API-Key:sk_live_abcdef123456']), ['-H', 'X-API-Key:[가림]']);
+    assert.deepEqual(maskArgs(['--header=X-API-Key:sk_live_abcdef123456', 'next']), ['--header=X-API-Key:[가림]', 'next']);
+    const basic = maskLine('curl -H "Authorization: Basic dXNlcjpwYXNzd29yZA==" https://h');
+    assert.ok(!basic.includes('dXNl') && basic.includes('Basic') && basic.includes('https://h'), basic);
+    assert.equal(maskLine('curl -u admin:hunter2 https://host/x'), 'curl -u admin:[가림] https://host/x');
+    assert.ok(!maskArgs(['/usr/bin/env GITLAB_TOKEN=glpat-x node'])[0].includes('glpat'));
+    // an arg holding a shell line is read word by word
+    assert.ok(!maskArgs(['-c', 'curl -H "X-API-Key: abc123" https://h'])[1].includes('abc123'));
+    assert.ok(!maskArgs(['-c', 'node x --flag=1 SECRET=abc'])[1].includes('=abc'));
+    assert.ok(!maskArgs(['-c', 'FOO=1 DB_PASSWORD=x node s.js'])[1].includes('=x '));
+    // still whole: a value with spaces after a secret option or KEY=
+    assert.deepEqual(maskArgs(['PASSWORD=my pass phrase']), ['PASSWORD=[가림]']);
+    assert.deepEqual(maskArgs(['--password', 'my pass phrase']), ['--password', '[가림]']);
+    // left alone
+    for (const args of [
+      ['run', 'auth:login', 'authelia:latest', 'auth-server:1.2', 'https://user@host/x', 'ssh://git@github.com/o/r.git', 'http://h:8080/@scope/p', 'https://host:8080/x', 'C:\\auth\\x.js', '-u', '1000:1000', 'path=/a'],
+      ['docker', 'run', '--user', 'node:node'],
+      ['run', '-u', 'node:node'],
+      ['python', '-u', 'C:\\srv\\a.py'],
+    ]) assert.deepEqual(maskArgs(args), args);
     assert.equal(urlHost('https://mcp.example.com/sse?key=1'), 'mcp.example.com');
     assert.equal(urlHost('not a url'), null);
   });
@@ -187,6 +211,10 @@ describe('명령 줄: 버전 고정 안 됨·비밀 가리기', () => {
     fast('mask args', () => maskArgs(Array.from({ length: N / 8 }, () => '--token')));
     fast('mask long', () => maskArgs(['--api-key=' + 'k'.repeat(N), 'https://h/?' + 'token=1&'.repeat(N / 8)]));
     fast('mask line', () => maskLine('a '.repeat(N / 2)));
+    fast('mask userinfo', () => maskArgs(['a://b:c@'.repeat(N / 8)]));
+    fast('mask scheme no at', () => maskArgs(['a://b'.repeat(N / 5)]));
+    fast('mask header', () => maskLine('Authorization: '.repeat(N / 15)));
+    fast('spaced arg', () => maskArgs(['a=1 '.repeat(N / 4)]));
     fast('perm note', () => permNote('Read(' + '.'.repeat(N) + ')'));
     fast('perm note bash', () => permNote('Bash(' + ' '.repeat(N)));
   });
@@ -229,6 +257,7 @@ describe('readAgentConfig (임시 홈 폴더)', () => {
           mcpServers: {
             github: { type: 'stdio', command: 'docker', args: ['run', '-i', '--rm', '-e', 'GITHUB_TOKEN', 'ghcr.io/github/github-mcp-server'], env: { GITHUB_TOKEN: 'ghp_realtokenrealtokenrealtoken1234' } },
             remote: { type: 'http', url: 'https://mcp.example.com/mcp?api_key=zzz', headers: { Authorization: 'Bearer zzz' } },
+            pg: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-postgres', 'postgresql://admin:Sup3rS3cret@db/app'] },
           },
           projects: {
             [project.replace(/\\/g, '/')]: { mcpServers: { local1: { command: 'uvx', args: ['mcp-server-fetch'] } }, allowedTools: ['Edit'], enabledMcpjsonServers: ['approved'] },
@@ -318,6 +347,7 @@ describe('readAgentConfig (임시 홈 폴더)', () => {
     assert.ok(!JSON.stringify(cfg).includes('ghp_realtoken'));
     assert.ok(!JSON.stringify(cfg).includes('zzz'));
     assert.ok(!JSON.stringify(cfg).includes('secret@example.com'));
+    assert.ok(!JSON.stringify(cfg).includes('Sup3rS3cret'));
     const remote = run('claude', 'mcp', 'remote')!;
     assert.equal(remote.transport, 'http');
     assert.equal(remote.host, 'mcp.example.com');
@@ -421,6 +451,91 @@ describe('readAgentConfig (임시 홈 폴더)', () => {
     const c4 = await readAgentConfig({ home: h3, projectPath: null });
     assert.ok(performance.now() - t2 < 1500);
     assert.equal(c4.permissions.find((p) => p.kind === 'approval')!.source.line, N / 4 + 1);
+  });
+
+  it('목록용 가벼운 읽기: 같은 플러그인·Claude MCP, 구성요소·다른 에이전트는 없음', async () => {
+    const lite = await readAgentConfig({ home, projectPath: project, only: 'claudeMcp', memo: new Map() });
+    assert.deepEqual(lite.plugins, cfg.plugins);
+    const mcp = (c: AgentConfig) => c.run.filter((r) => r.kind === 'mcp' && r.source.agent === 'claude').map((r) => [r.name, r.state, r.source.scope, r.source.plugin]);
+    assert.deepEqual(mcp(lite), mcp(cfg));
+    assert.equal(lite.components.length, 0);
+    assert.ok(!lite.files.some((f) => f.agent !== 'claude'));
+    assert.ok(!lite.run.some((r) => r.source.scope === 'plugin' && r.kind !== 'mcp'));
+  });
+
+  it('memo: 한 번 읽은 파일은 같은 목록 만들기 동안 다시 읽지 않는다', async () => {
+    const h = join(root, 'home-memo');
+    write(join(h, '.claude.json'), JSON.stringify({ mcpServers: { a: { command: 'x' } } }));
+    const memo = new Map();
+    const names = (c: AgentConfig) => c.run.filter((r) => r.kind === 'mcp').map((r) => r.name);
+    assert.deepEqual(names(await readAgentConfig({ home: h, projectPath: null, only: 'claudeMcp', memo })), ['a']);
+    write(join(h, '.claude.json'), JSON.stringify({ mcpServers: { a: { command: 'x' }, b: { command: 'y' } } }));
+    const again = await readAgentConfig({ home: h, projectPath: null, only: 'claudeMcp', memo });
+    assert.deepEqual(names(again), ['a']);
+    assert.equal(again.files.filter((f) => f.path === join(h, '.claude.json')).length, 1);
+    assert.deepEqual(names(await readAgentConfig({ home: h, projectPath: null })), ['a', 'b']);
+  });
+
+  it('manifest가 기본 파일·폴더를 다시 가리켜도 한 번만 읽는다', async () => {
+    const h = join(root, 'home-dup');
+    const pl = join(h, 'plugins', 'dup');
+    write(join(h, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'dup@mkt': true } }));
+    write(join(h, '.claude', 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: { 'dup@mkt': [{ scope: 'user', installPath: pl }] } }));
+    write(join(pl, 'hooks', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'echo hi' }] }] } }));
+    write(join(pl, '.mcp.json'), JSON.stringify({ srv: { command: 'node', args: ['s.js'] } }));
+    write(join(pl, 'extra.mcp.json'), JSON.stringify({ extra: { command: 'node' } }));
+    write(join(pl, 'commands', 'hello.md'), '---\ndescription: hi\n---\nhello');
+    write(join(pl, 'agents', 'a.md'), '---\nname: a\ndescription: a\n---\nbody');
+    write(join(pl, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'dup', mcpServers: ['./.mcp.json', './extra.mcp.json'], hooks: './hooks/hooks.json', commands: './commands', agents: ['./agents/'] }));
+    const c = await readAgentConfig({ home: h, projectPath: null });
+    const mine = c.run.filter((r) => r.source.plugin === 'dup@mkt').map((r) => `${r.kind}:${r.name}`);
+    assert.deepEqual(mine.sort(), ['hook:SessionStart', 'mcp:extra', 'mcp:srv']);
+    assert.deepEqual(c.components.filter((x) => x.source.plugin === 'dup@mkt').map((x) => `${x.kind}:${x.name}`).sort(), ['agent:a', 'command:hello']);
+    assert.equal(c.files.filter((f) => f.path === join(pl, 'hooks', 'hooks.json')).length, 1);
+    assert.equal(c.files.filter((f) => f.path === join(pl, '.mcp.json')).length, 1);
+  });
+
+  it('disableAllHooks: 마지막으로 적은 파일(사용자 → 프로젝트 → 로컬)의 값', async () => {
+    const h = join(root, 'home-hooks');
+    const pj = join(root, 'proj-hooks');
+    const hooks = { SessionStart: [{ hooks: [{ type: 'command', command: 'echo hi' }] }] };
+    const userFile = join(h, '.claude', 'settings.json');
+    const state = (c: AgentConfig) => c.run.find((r) => r.kind === 'hook' && r.source.agent === 'claude')!.state;
+    const rows = (c: AgentConfig) => c.permissions.filter((p) => p.kind === 'disableAllHooks').map((p) => p.source.scope);
+    write(userFile, JSON.stringify({ disableAllHooks: true, hooks }));
+    write(join(pj, '.claude', 'settings.local.json'), JSON.stringify({ disableAllHooks: false }));
+    let c = await readAgentConfig({ home: h, projectPath: pj });
+    assert.equal(state(c), 'on');
+    assert.deepEqual(rows(c), []);
+    c = await readAgentConfig({ home: h, projectPath: null });
+    assert.equal(state(c), 'off');
+    assert.deepEqual(rows(c), ['user']);
+    // not a boolean: the user's value stays in force
+    write(join(pj, '.claude', 'settings.local.json'), JSON.stringify({ disableAllHooks: 'true' }));
+    write(userFile, JSON.stringify({ disableAllHooks: false, hooks }));
+    c = await readAgentConfig({ home: h, projectPath: pj });
+    assert.equal(state(c), 'on');
+    assert.deepEqual(rows(c), []);
+    write(join(pj, '.claude', 'settings.json'), JSON.stringify({ disableAllHooks: true }));
+    c = await readAgentConfig({ home: h, projectPath: pj });
+    assert.equal(state(c), 'off');
+    assert.deepEqual(rows(c), ['project']);
+    write(join(pj, '.claude', 'settings.local.json'), JSON.stringify({ disableAllHooks: true }));
+    c = await readAgentConfig({ home: h, projectPath: pj });
+    assert.equal(state(c), 'off');
+    assert.deepEqual(rows(c), ['local']);
+  });
+
+  it('플러그인이 가리키는 경로는 열기 전에 철자로 판정한다 (UNC는 열지 않음)', () => {
+    const r = join(root, 'plug');
+    assert.equal(pluginPath(r, '../x.json'), null);
+    assert.equal(pluginPath(r, '${CLAUDE_PLUGIN_ROOT}/hooks/h.json'), join(r, 'hooks', 'h.json'));
+    assert.equal(pluginPath(r, './commands/'), join(r, 'commands'));
+    assert.equal(pluginPath(r, join(root, 'elsewhere.json')), null);
+    if (process.platform === 'win32') {
+      assert.equal(pluginPath(r, '\\\\host\\share\\m.json'), null);
+      assert.equal(pluginPath(r, '//host/share/m.json'), null);
+    }
   });
 });
 

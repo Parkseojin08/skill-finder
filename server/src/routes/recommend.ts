@@ -22,7 +22,11 @@ export function recommendRouter(ctx: AppContext): Router {
   r.post('/readme-skills', (req, res) => {
     const parsed = Body.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: '프로젝트 폴더 경로를 입력하세요.', code: 'INVALID_PATH' });
+      // only the word lists wrong: say so (the path message sent the user looking at the wrong field)
+      const words = parsed.error.issues.length > 0 && parsed.error.issues.every((i) => i.path[0] === 'extra' || i.path[0] === 'exclude');
+      res
+        .status(400)
+        .json(words ? { error: '더한 단어는 20개, 뺀 단어는 50개, 한 단어는 60자까지입니다.', code: 'INVALID_WORDS' } : { error: '프로젝트 폴더 경로를 입력하세요.', code: 'INVALID_PATH' });
       return;
     }
     try {

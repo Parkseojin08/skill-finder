@@ -40,4 +40,13 @@ describe('검색 결과 카테고리 (키워드 규칙)', () => {
   it('맞는 규칙이 없으면 기타', () => {
     assert.deepEqual(categorize({ name: 'xyz', description: '' }), ['other']);
   });
+
+  it('마켓플레이스 분류가 Object 이름(constructor·__proto__)이어도 정해 둔 카테고리만 나온다', () => {
+    for (const k of [...Object.getOwnPropertyNames(Object.prototype), 'Constructor', ' __PROTO__ ']) {
+      const plain = categorize({ name: 'helper', description: 'Does helpful things.', marketplaceCategory: k });
+      assert.deepEqual(plain, ['other'], k);
+      assert.equal(JSON.stringify(plain), '["other"]', k);
+      assert.deepEqual(categorize({ name: 'sql-helper', description: 'Write SQL migrations.', marketplaceCategory: k }), ['data'], k);
+    }
+  });
 });

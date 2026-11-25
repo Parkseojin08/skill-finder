@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useId, useState, type ReactNode } from 'react';
 import { CATEGORY, METHOD, TRUST } from '../labels.ts';
 import type { ResultItem } from '../types.ts';
 import { Icon } from './Icon.tsx';
@@ -173,6 +173,9 @@ export function FacetPanel({
   footer?: ReactNode;
 }) {
   const [open, setOpen] = useState(false); // narrow screens only; always shown on desktop
+  // the update radios' group is this panel's own: the search and README 추천 panels stay mounted side by side, and
+  // one shared name made them one group that unchecked each other's pick
+  const updatedGroup = useId();
   useOwnerPrefs(); // the 믿는 제작자 group follows a change made on a card or in the settings
   const active = facetCount(value) + (extra?.active ?? 0);
   const toggle = (g: Group, v: string) => {
@@ -244,16 +247,15 @@ export function FacetPanel({
                 <label key={k} className="facet-opt">
                   <input
                     type={g === 'updated' ? 'radio' : 'checkbox'}
-                    name={g === 'updated' ? 'facet-updated' : undefined}
+                    name={g === 'updated' ? updatedGroup : undefined}
                     checked={sel.includes(k)}
                     disabled={!counts.get(k) && !sel.includes(k)}
                     onChange={() => toggle(g, k)}
-                    onClick={(e) => {
-                      // a picked radio clicked again turns the window off
-                      if (g === 'updated' && sel.includes(k)) {
-                        e.preventDefault();
-                        toggle(g, k);
-                      }
+                    // a picked radio clicked again turns the window off. The click is not cancelled: React redraws
+                    // the radio unchecked before the browser undoes a cancelled click, which then checked it again
+                    // while the filter was off
+                    onClick={() => {
+                      if (g === 'updated' && sel.includes(k)) toggle(g, k);
                     }}
                   />
                   <span className="facet-label">

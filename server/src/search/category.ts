@@ -122,12 +122,14 @@ export function categorize(skill: CategorizeInput): Category[] {
 
   const mp = skill.marketplaceCategory?.trim().toLowerCase() ?? '';
   const out: Category[] = [];
-  if (MARKETPLACE_SPECIFIC[mp]) out.push(MARKETPLACE_SPECIFIC[mp]);
+  // own entries only: a remote category "constructor" or "__proto__" found Object.prototype's members
+  const specific = Object.hasOwn(MARKETPLACE_SPECIFIC, mp) ? MARKETPLACE_SPECIFIC[mp] : undefined;
+  if (specific) out.push(specific);
   const ranked = [...scores].filter(([, s]) => s >= 1).sort((a, b) => b[1] - a[1] || CATEGORIES.indexOf(a[0]) - CATEGORIES.indexOf(b[0]));
   // A second category must be more than half as strong as the first: one stray word in the
   // description ("encrypting" in the pdf skill) should not add 보안 next to a name match.
   const top = ranked[0]?.[1] ?? 0;
   for (const [c, s] of ranked) if (out.length < MAX_CATEGORIES && !out.includes(c) && (s === top || s > top / 2)) out.push(c);
-  if (out.length === 0) out.push(MARKETPLACE_GENERIC[mp] ?? 'other');
+  if (out.length === 0) out.push((Object.hasOwn(MARKETPLACE_GENERIC, mp) ? MARKETPLACE_GENERIC[mp] : undefined) ?? 'other');
   return out;
 }

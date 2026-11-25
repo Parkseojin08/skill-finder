@@ -1,11 +1,12 @@
 import { homedir } from 'node:os';
-import { join, sep } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { SKILLS_CLI_PATH, SKILLS_CLI_VERSION } from '../config.ts';
 import type { MarketplaceRow, PluginRow, SkillRow } from '../db/store.ts';
 import type { RepoInstallInfo } from '../indexer.ts';
 import { formatCommand } from '../claude/cli.ts';
+import { pathWithin } from '../util/paths.ts';
 import { skillFolderName } from './installed.ts';
-import { AGENTS, CLAUDE_CODE, type AgentId } from './agents.ts';
+import { AGENTS, CLAUDE_CODE, installFolders, type AgentId } from './agents.ts';
 import { isAgentId, isCommitSha, isPluginName, isRepo, isRepoDir, isSkillName } from './validate.ts';
 
 export type InstallScope = 'user' | 'project' | 'local';
@@ -30,8 +31,6 @@ export type InstallPlan = {
   /** Install button disabled (command-source plugins). */
   disabled?: boolean;
 };
-
-const NPX_SKILLS = `npx skills@${SKILLS_CLI_VERSION}`;
 
 /**
  * `-y` only for the app's own run, after its confirm dialog (D-5). The command shown for running by hand (copied,
@@ -80,7 +79,10 @@ const manual = (command: string, reason: string, disabled = false): InstallPlan 
   disabled,
 });
 
-export function planInstall(skill: SkillRow, plugin: PluginRow | null, marketplace: MarketplaceRow | null): InstallPlan {
+/** The app's marketplaces by name (storeLookup and search/result.ts's Lookup are ones). */
+export type MarketplaceRegistry = { marketplace(name: string): Pick<MarketplaceRow, 'name' | 'repo'> | null | undefined };
+
+export function planInstall(skill: SkillRow, plugin: PluginRow | null, marketplaces: MarketplaceRegistry | null): InstallPlan {
   const flags: string[] = skill.risk_json ? JSON.parse(skill.risk_json) : [];
   if (skill.origin === 'wellknown') {
     const domain = (JSON.parse(skill.install_json ?? '{}') as { domain?: string }).domain ?? '';
@@ -89,6 +91,7 @@ export function planInstall(skill: SkillRow, plugin: PluginRow | null, marketpla
   }
 
   if (skill.origin === 'plugin' && plugin) {
+    const marketplace = marketplaces?.marketplace(plugin.marketplace) ?? null;
     const cmd = formatCommand('claude', ['plugin', 'install', `${plugin.name}@${plugin.marketplace}`]);
     if (plugin.source_kind === 'command') return manual(cmd, '설치할 때 마켓플레이스가 지정한 명령을 실행하는 command 출처라 앱에서 설치하지 않습니다. 터미널에서 직접 확인 후 설치하세요.', true);
     if (['npm', 'archive', 'unknown'].includes(plugin.source_kind) || !plugin.repo) return manual(cmd, `${plugin.source_kind} 출처 또는 GitHub 외 호스트라 앱에서 설치하지 않습니다`);
@@ -102,6 +105,15 @@ export function planInstall(skill: SkillRow, plugin: PluginRow | null, marketpla
   const repo = skill.repo ?? '';
   if (flags.includes('pluginRootDependency')) {
     if (info?.marketplaceName && info.pluginName && isPluginName(info.pluginName) && isPluginName(info.marketplaceName) && isRepo(repo)) {
+      // in the app one marketplace name is one repo (as run.ts holds Claude Code's list to): a fork or look-alike
+      // named like a marketplace the app has for another repo would be checked, rechecked and registered as that one (R2-1)
+      const known = marketplaces?.marketplace(info.marketplaceName);
+      if (known && known.repo.toLowerCase() !== repo.toLowerCase()) {
+        return manual(
+          formatCommand('claude', ['plugin', 'marketplace', 'add', repo]),
+          `마켓플레이스 이름 ${info.marketplaceName}은(는) 앱에 다른 저장소(${known.repo})로 등록되어 있어 이 저장소의 플러그인은 앱에서 설치하지 않습니다`,
+        );
+      }
       return pluginPlan(info.pluginName, { name: info.marketplaceName, repo });
     }
     return manual(
@@ -159,14 +171,23 @@ export function buildSteps(plan: InstallPlan, scope: InstallScope, projectPath: 
   return [];
 }
 
-export function installLocation(plan: InstallPlan, scope: InstallScope, projectPath: string | null, agents: readonly AgentId[] = [CLAUDE_CODE]): string {
+/** `env`: what the skills CLI is given, which may move Claude Code's user folder (agents.ts claudeUserInstallDir, R2-4). */
+export function installLocation(plan: InstallPlan, scope: InstallScope, projectPath: string | null, agents: readonly AgentId[] = [CLAUDE_CODE], env?: NodeJS.ProcessEnv): string {
   if (plan.method === 'skills-cli') {
     // the folder the CLI writes (its own name rule), in the system's path style (review 2026-11-02: "\" and "/" mixed);
-    // one per folder when several agents share one (a project's .agents/skills)
+    // one per folder when several agents share one (.agents/skills: a project's, and the user's for R1-2's agents);
+    // a user folder outside the home (CLAUDE_CONFIG_DIR) as its whole path
     const folder = skillFolderName(plan.skillName!);
     const to = new Set(installAgents(agents));
-    const dirs = [...new Set(AGENTS.filter((a) => to.has(a.id)).map((a) => (scope === 'user' ? a.globalDir : a.projectDir)))];
-    const where = dirs.map((d) => (scope === 'user' ? `~/${d}/${folder}/` : `${join(projectPath!, ...d.split('/'), folder)}${sep}`));
+    const home = homedir();
+    const dirs = [
+      ...new Set(
+        installFolders(scope === 'user' ? 'user' : 'project', scope === 'user' ? home : projectPath!, env)
+          .filter((f) => f.agents.some((a) => to.has(a.id)))
+          .map((f) => f.dir),
+      ),
+    ];
+    const where = dirs.map((d) => (scope === 'user' && pathWithin(d, home) ? `~/${relative(home, d).split(sep).join('/')}/${folder}/` : `${join(d, folder)}${sep}`));
     return scope === 'user' ? where.join(', ') : `${where.join(', ')} (+ skills-lock.json)`;
   }
   if (plan.method === 'plugin') {
@@ -176,5 +197,3 @@ export function installLocation(plan: InstallPlan, scope: InstallScope, projectP
   }
   return '';
 }
-
-export { NPX_SKILLS };

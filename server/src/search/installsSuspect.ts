@@ -90,9 +90,18 @@ export function ratioSuspect(installs: number | null, stars: number | null): boo
   return installs != null && stars != null && stars < SUSPECT_RULES.lowStars && installs / Math.max(stars, 1) > SUSPECT_RULES.ratio;
 }
 
+/**
+ * Whether any rule can judge this count: none does below SUSPECT_RULES.bigInstalls, for a well-known site, a row
+ * without a repo, or an official or partner skill. installsSuspect returns null otherwise without reading anything,
+ * so a caller can skip finding the star count (and the trust tier, when it leaves `exempt` out and checks it after).
+ */
+export function mayBeSuspect<T extends Pick<SuspectInput, 'repo' | 'origin' | 'installs' | 'exempt'>>(s: T): s is T & { repo: string; installs: number } {
+  return !s.exempt && !!s.repo && s.origin !== 'wellknown' && s.installs != null && s.installs >= SUSPECT_RULES.bigInstalls;
+}
+
 /** Why this download count is not trusted, or null. */
 export function installsSuspect(store: Store, s: SuspectInput): InstallsSuspect | null {
-  if (s.exempt || !s.repo || s.origin === 'wellknown' || s.installs == null || s.installs < SUSPECT_RULES.bigInstalls) return null;
+  if (!mayBeSuspect(s)) return null;
   const reasons: SuspectReason[] = [];
   if (ratioSuspect(s.installs, s.stars)) reasons.push('ratio');
   const f = factsOf(store);

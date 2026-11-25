@@ -4,7 +4,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
-import { readAgentConfig } from '../agentConfig/read.ts';
+import { readAgentConfig, type PluginState, type ReadMemo } from '../agentConfig/read.ts';
 import { CLAUDE_CODE } from '../install/agents.ts';
 import { pathKey, pathWithin, scanInstalledSkills, scanPluginSkills, type InstalledSkill, type PluginSkill } from '../install/installed.ts';
 import type { Store } from '../db/store.ts';
@@ -150,6 +150,7 @@ export function listProjects(store: Store, opts: ListOptions = {}, fresh = false
   if (!fresh && cache && cache.key === home && now - cache.at < CACHE_MS) return cache.value;
   // one read at a time: a second "새로 읽기" joins the one in flight (each hashes every project's skill folders)
   if (building && building.key === home) return building.value;
+  const started = Date.now();
   const value = buildProjects(store, home, now);
   cache = { key: home, at: now, value };
   const mine = { key: home, value };
@@ -157,7 +158,11 @@ export function listProjects(store: Store, opts: ListOptions = {}, fresh = false
   const release = () => {
     if (building === mine) building = null;
   };
-  value.then(release, () => {
+  value.then(() => {
+    release();
+    // kept for a minute from when it is ready (a slow build would otherwise be stale at once)
+    if (cache?.value === value) cache.at = now + (Date.now() - started);
+  }, () => {
     release();
     if (cache?.value === value) cache = null;
   });
@@ -177,6 +182,8 @@ async function buildProjects(store: Store, home: string, now: number): Promise<P
     return pluginSkillCache.get(key)!;
   };
   const usage = usageRows(store, usageWindowStart(now));
+  // ~/.claude.json, the user settings and the user plugins' files: read once for all projects of this build
+  const memo: ReadMemo = new Map();
 
   const projects: ProjectSummary[] = [];
   for (const { path, from } of known) {
@@ -189,11 +196,12 @@ async function buildProjects(store: Store, home: string, now: number): Promise<P
       errors.push('skills');
     }
     let plugins: Array<{ id: string; scope: string; enabled: boolean; installPath: string | null }> = [];
+    let readPlugins: PluginState[] | undefined;
     let mcpProject = 0;
     let mcpTotal = 0;
     try {
-      const cfg = await readAgentConfig({ home, projectPath: path });
-      plugins = cfg.plugins;
+      const cfg = await readAgentConfig({ home, projectPath: path, only: 'claudeMcp', memo });
+      plugins = readPlugins = cfg.plugins;
       for (const r of cfg.run) {
         if (r.kind !== 'mcp' || r.source.agent !== 'claude' || r.state !== 'on') continue;
         mcpTotal++;
@@ -215,7 +223,7 @@ async function buildProjects(store: Store, home: string, now: number): Promise<P
 
     let standard: ProjectSummary['standard'] = null;
     try {
-      const st = await projectStandard(path, { home });
+      const st = await projectStandard(path, { home, plugins: readPlugins });
       standard = { hasStandard: st.hasStandard, ok: st.ok, counts: st.counts };
     } catch {
       errors.push('standard');

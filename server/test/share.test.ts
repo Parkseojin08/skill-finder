@@ -74,7 +74,7 @@ describe('공유 링크', () => {
 
   it('공유 페이지는 앱의 설치 명령 두 모양을 보이고, 나머지는 빼고 글자로만 그린다', { skip: !existsSync(SHARE_JS) && 'site/ 없음 (git에 없는 소개 사이트)' }, () => {
     const cli = planInstall(skill, null, null).command;
-    const plug = planInstall({ ...skill, origin: 'plugin', plugin_id: plugin.id } as SkillRow, plugin, mp).command;
+    const plug = planInstall({ ...skill, origin: 'plugin', plugin_id: plugin.id } as SkillRow, plugin, { marketplace: () => mp }).command;
     assert.match(cli, /^npx skills@/);
     assert.match(plug, /^claude plugin install /);
 

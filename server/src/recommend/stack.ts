@@ -236,7 +236,7 @@ function packageJsonDeps(text: string): string[] {
   const out: string[] = [];
   for (const k of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
     const v = (pkg as Record<string, unknown>)[k];
-    if (v && typeof v === 'object' && !Array.isArray(v)) out.push(...Object.keys(v));
+    if (v && typeof v === 'object' && !Array.isArray(v)) for (const name of Object.keys(v)) out.push(name); // no spread: a huge list overflows the argument limit
   }
   return out;
 }
@@ -263,6 +263,9 @@ function quoted(line: string): string[] {
   return out;
 }
 
+/** A line without its quoted strings (same one scan as quoted()): the ] of "uvicorn[standard]" does not end an array. */
+const unquoted = (line: string) => line.replace(/"[^"\n]*"|'[^'\n]*'/g, '');
+
 function pyprojectDeps(text: string): string[] {
   const out: string[] = [];
   let section = '';
@@ -283,7 +286,8 @@ function pyprojectDeps(text: string): string[] {
           const m = q.match(NAME);
           if (m) out.push(m[1]);
         }
-        inArray = !body.includes(']');
+        // the closing bracket outside quotes and before a trailing comment ("fastapi",  # see [docs])
+        inArray = !unquoted(body).split('#', 1)[0].includes(']');
       }
       continue;
     }
@@ -345,7 +349,7 @@ function readSmall(path: string): string | null {
   try {
     const st = statSync(path);
     if (!st.isFile() || st.size > MAX_FILE_BYTES) return null;
-    return readFileSync(path, 'utf8');
+    return readFileSync(path, 'utf8').replace(/^\uFEFF/, ''); // a BOM (PowerShell 5.1, some editors) breaks JSON.parse
   } catch {
     return null;
   }

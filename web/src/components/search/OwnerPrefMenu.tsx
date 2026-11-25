@@ -8,7 +8,16 @@ import './owner-prefs.css';
  * repository from searches, README recommendations and browsing, or trust its owner (a side filter only, the order
  * and the risk stay). Each item undoes itself once set. Nothing shows for a skill without a GitHub repo.
  */
-export function OwnerPrefMenu({ repo, className = '' }: { repo: string | null; className?: string }) {
+export function OwnerPrefMenu({
+  repo,
+  className = '',
+  onHidden,
+}: {
+  repo: string | null;
+  className?: string;
+  /** The repository was hidden: called once it is saved, before the screens redraw without it. */
+  onHidden?: () => void;
+}) {
   const prefs = useOwnerPrefs();
   const ref = useRef<HTMLDetailsElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -45,12 +54,22 @@ export function OwnerPrefMenu({ repo, className = '' }: { repo: string | null; c
   const ownerHidden = prefs.of(owner) === 'hide';
   const ownerTrusted = prefs.of(owner) === 'trust';
 
-  const act = async (fn: () => Promise<void>) => {
+  const act = async (fn: () => Promise<void>, done?: () => void) => {
+    // as with Esc, the focus goes back to the menu's button: the item pressed is disabled while busy and hidden once
+    // the menu closes, which would leave a keyboard user on <body> (D#be06)
+    const hadFocus = !!ref.current?.contains(document.activeElement);
     setBusy(true);
     setError(null);
     try {
       await fn();
-      if (ref.current) ref.current.open = false;
+      const d = ref.current;
+      if (d) {
+        d.open = false;
+        const now = document.activeElement;
+        if (hadFocus && (!now || now === document.body || d.contains(now))) d.querySelector('summary')?.focus();
+      }
+      // right after the save, before React draws the new preferences (the store's update is not flushed at once)
+      done?.();
     } catch (e) {
       setError(t('바꾸지 못했습니다: {0}', (e as Error).message));
     } finally {
@@ -77,7 +96,7 @@ export function OwnerPrefMenu({ repo, className = '' }: { repo: string | null; c
             className="ghost"
             disabled={busy || ownerHidden}
             title={t('검색·README 추천·둘러보기에서 이 저장소의 스킬을 뺍니다. 설정에서 되돌릴 수 있습니다.')}
-            onClick={() => act(() => saveOwnerPref(r, 'repo', 'hide'))}
+            onClick={() => act(() => saveOwnerPref(r, 'repo', 'hide'), onHidden)}
           >
             {t('이 저장소 숨기기')}
           </button>

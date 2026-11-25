@@ -19,6 +19,7 @@ import { skillKeywords } from '../routes/similar.ts';
 import type { Settings } from '../settings.ts';
 import { RAW_MAX_BYTES } from '../sources/github.ts';
 import { looksBinary } from '../util/http.ts';
+import { sanitizeLine, sanitizeText } from '../util/sanitize.ts';
 import { isTextPath, MAX_FILE_BYTES } from '../util/textFiles.ts';
 import { skillTokens } from '../util/tokens.ts';
 
@@ -102,14 +103,14 @@ const QUALITY_TEXT: Record<QualityCode, [LintSeverity, string]> = {
 
 const RISK_TEXT: Partial<Record<RiskFlag, string>> = {
   scripts: '실행 가능한 코드 파일이 있습니다',
-  preapprovedBash: 'allowed-tools가 Bash를 미리 허락합니다',
-  unscopedBash: 'allowed-tools가 Bash를 명령 제한 없이 허락합니다',
+  preapprovedBash: 'allowed-tools가 셸(Bash·PowerShell)을 미리 허락합니다',
+  unscopedBash: 'allowed-tools가 셸(Bash·PowerShell)을 명령 제한 없이 허락합니다',
   shellInjection: '!`명령`이 스킬을 읽기 전에 실행됩니다',
   skillHooks: '스킬이 훅을 등록합니다',
   pluginRootDependency: '${CLAUDE_PLUGIN_ROOT}에 기댑니다(플러그인으로만 동작)',
   curlPipeShell: '원격 스크립트를 내려받아 바로 실행합니다',
   rmRf: 'rm -rf가 있습니다',
-  unscanned: 'SKILL.md가 512KB를 넘거나 frontmatter가 너무 커서 일부만 검사했습니다',
+  unscanned: 'SKILL.md가 512KB를 넘거나 frontmatter가 너무 크거나 YAML 별칭을 쓰거나 YAML 오류로 allowed-tools·hooks를 읽지 못해 일부만 검사했습니다',
   hiddenContent: '화면에 보이지 않지만 Claude는 읽는 내용이 있습니다',
   obfuscatedExec: '인코딩한 내용을 풀어 실행합니다',
   claudeConfigTamper: 'Claude Code 설정을 바꾸거나 권한 확인을 끕니다',
@@ -286,7 +287,9 @@ export async function lintSkillFolder(dir: string, ctx: LintContext = {}): Promi
 async function lintAt(dir: string, root: LintRoot, ctx: LintContext): Promise<LintResult> {
   const folder = basename(dir);
   const problems: LintProblem[] = [];
-  const add = (severity: LintSeverity, code: string, message: string, file?: string, line?: number | null) => problems.push({ severity, code, message, ...(file ? { file } : {}), ...(line != null ? { line } : {}) });
+  // File names come from the folder as they are (on Linux and macOS a name may hold escape sequences or a newline):
+  // they are read by that name, but shown without control characters, so the CLI's output cannot be rewritten by one.
+  const add = (severity: LintSeverity, code: string, message: string, file?: string, line?: number | null) => problems.push({ severity, code, message, ...(file ? { file: sanitizeLine(file) } : {}), ...(line != null ? { line } : {}) });
 
   let raw: string | null = null;
   // as the other files: only the folder's own plain file, up to the index's limit
@@ -336,12 +339,16 @@ async function lintAt(dir: string, root: LintRoot, ctx: LintContext): Promise<Li
     }
     checked++;
     const flags = textFileFlags(body, rel);
-    if (flags.length) findings.push({ path: rel, flags, evidence: textEvidence(body, rel) });
+    if (flags.length) findings.push({ path: sanitizeLine(rel), flags, evidence: textEvidence(body, rel).map((e) => ({ ...e, path: sanitizeLine(e.path) })) });
   }
   if (skipped) add('info', 'filesSkipped', `텍스트 파일 ${skipped}개는 검사하지 않았습니다(256KB 초과, 50개 넘음, 링크, 바이너리)`);
 
   const input = { files, allowedTools: meta.allowedTools, body: meta.body, hasHooks: meta.hasHooks, raw, partial: meta.frontmatterTooLarge || Buffer.byteLength(raw) >= RAW_MAX_BYTES - 3 };
-  const evidence = riskEvidence(input, { perFlag: 20 });
+  // The places are looked up in the text as frontmatter.ts split it (sanitized: a CRLF file's body is LF), so the body
+  // is its end and the lines are the page's. The flags stay on the text as read, as the index computes them.
+  const pageText = sanitizeText(raw).replace(/^\uFEFF/, '');
+  const evidence = riskEvidence({ ...input, raw: pageText }, { perFlag: 20 });
+  if (evidence.scripts) evidence.scripts = { ...evidence.scripts, items: evidence.scripts.items.map((it) => ({ ...it, path: sanitizeLine(it.path), excerpt: sanitizeLine(it.excerpt) })) };
   const flags = [...new Set([...skillRiskFlags(input), ...findings.flatMap((f) => f.flags)])];
   const level = riskLevel(flags);
   const levelOf = (f: RiskFlag): LintSeverity => (INFO_FLAGS.has(f) ? 'info' : RISK_ORDER[riskLevel([f])] >= RISK_ORDER.high ? 'error' : 'warning');

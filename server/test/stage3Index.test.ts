@@ -17,7 +17,7 @@ import { buildSkillRow, writeSkillRow } from '../src/indexer.ts';
 import { findSimilar } from '../src/routes/similar.ts';
 import { bumpIndexGeneration, indexGeneration, trackIndexChanges } from '../src/search/indexGeneration.ts';
 import { pruneRepoStars, starsDay } from '../src/sources/github.ts';
-import { recheckRiskRules } from '../src/tasks.ts';
+import { runRiskRecheck } from '../src/tasks.ts';
 import { startTestServer } from './helpers.ts';
 
 const realFetch = globalThis.fetch;
@@ -241,7 +241,7 @@ describe('B8 거의 같은 사본 묶기', () => {
     const fresh = buildSkillRow({ repo: 'o/r', sha: 'a'.repeat(40), dirPath: 'skills/done', raw, tree: new TreeIndex([]), origin: 'generic', pluginId: null, extraFlags: [], install: null, lastCommitAt: null });
     ctx.store.upsertSkill(fresh, ''); // current rules, no signature: the fill pass reads it
     assert.equal(ctx.store.getSkill(row.id)!.minhash, null);
-    await recheckRiskRules(ctx);
+    await runRiskRecheck(ctx);
     assert.equal(decodeMinhash(ctx.store.getSkill(row.id)!.minhash)?.length, MINHASH_SIZE);
     assert.equal(decodeMinhash(ctx.store.getSkill(fresh.id)!.minhash)?.length, MINHASH_SIZE);
   });

@@ -440,6 +440,17 @@ describe('F14 보관과 되돌리기', () => {
     assert.equal(skillFolderTarget('project', project, join(project, '.claude', 'skills', '..x')), null);
   });
 
+  it('허용 위치 검사: skills CLI가 쓰는 CLAUDE_CONFIG_DIR 아래 Claude Code 폴더도 (R2-4)', () => {
+    const home = tmp('sf-s3b-h-');
+    const moved = tmp('sf-s3b-conf-');
+    const env = { CLAUDE_CONFIG_DIR: moved };
+    // the folder a user-scope install replaced (and kept) there can be measured and put back
+    assert.equal(skillFolderTarget('user', null, join(moved, 'skills', 'x'), home, env), join(moved, 'skills', 'x'));
+    assert.equal(skillFolderTarget('user', null, join(moved, 'x'), home, env), null, '그 skills 폴더 바로 아래만');
+    assert.equal(skillFolderTarget('user', null, join(moved, 'skills', 'x'), home, {}), null, '변수가 없으면 설치 위치가 아님');
+    assert.ok(skillFolderTarget('user', null, join(home, '.claude', 'skills', 'x'), home, env), '읽는 곳(~/.claude/skills)은 그대로');
+  });
+
   it('스킬 삭제 직전에 보관하고, 복사가 깨지면 지우지 않는다', async () => {
     const ctx = ctxOf();
     const { project, folder } = projectWithSkill();

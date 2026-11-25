@@ -6,7 +6,7 @@ import { describe, it } from 'node:test';
 import { createContext } from '../src/bootstrap.ts';
 import { TreeIndex } from '../src/discovery/tree.ts';
 import { buildSkillRow } from '../src/indexer.ts';
-import { pluginCommitKey, pluginIndexInfo, scanInstalledSkills, scanPluginSkills } from '../src/install/installed.ts';
+import { declaredSkillDirs, installedSkillIds, pluginCommitKey, pluginIndexInfo, scanInstalledSkills, scanPluginSkills } from '../src/install/installed.ts';
 
 const md = (name: string, body = 'Body.') => `---\nname: ${name}\ndescription: ${name} does things.\n---\n${body}\n`;
 
@@ -52,6 +52,21 @@ describe('설치된 스킬과 색인 연결 (UI 토론 3단계)', () => {
     assert.equal(got.d.skillId, null);
     assert.equal(got.d.change, 'unknown');
     assert.equal(got.d.risk.level, 'high', '색인에 없어도 설치된 파일에 규칙을 돌린다');
+
+    // R1-5: the badges' ids, matched the same way from SKILL.md alone
+    const ids = (await scanInstalledSkills(ctx.store, 'project', project)).flatMap((s) => (s.skillId ? [s.skillId] : []));
+    assert.deepEqual(await installedSkillIds(ctx.store, 'project', project), ids);
+    assert.equal(ids.length, 3);
+  });
+
+  it('공백이 든 이름의 lock 항목도 CLI가 만든 폴더로 잇는다 (R1-6)', async () => {
+    const { ctx, project, index, install } = setup();
+    index('o/r', 'skills/web-guide', md('Web Guide'));
+    // edited, so the same-text match cannot link it: only the lock entry can
+    install('web-guide', md('Web Guide', 'edited'));
+    writeFileSync(join(project, 'skills-lock.json'), JSON.stringify({ version: 1, skills: { 'Web Guide': { source: 'o/r', skillPath: 'skills/web-guide/SKILL.md' } } }));
+    const [row] = await scanInstalledSkills(ctx.store, 'project', project);
+    assert.equal(row.skillId, 'gh:o/r:skills/web-guide');
   });
 
   it('색인에 없는 플러그인은 모름, 있으면 최고 위험과 커밋 비교', () => {
@@ -182,6 +197,16 @@ describe('플러그인 안의 스킬 (사용자 보고 2026-11-04)', () => {
     symlinkSync(outside, join(root, 'skills', 'linked'), 'junction');
     const again = await scanPluginSkills(ctx.store, { id: 'p@m', scope: 'project', installPath: root, enabled: true });
     assert.ok(!again.some((s) => s.name === 'outside'));
+  });
+
+  it('plugin.json의 skills 경로는 열기 전에 철자로 플러그인 안인지 본다 (R1-9)', () => {
+    // judged without touching the file system: no UNC path is opened here, even if the check broke
+    const root = mkdtempSync(join(tmpdir(), 'sf-plugin-'));
+    const other = root[0].toUpperCase() === 'Z' ? 'Y:x' : 'Z:x';
+    const outside = ['../outside', join(tmpdir(), 'elsewhere'), ...(process.platform === 'win32' ? ['\\\\203.0.113.5\\s', '//203.0.113.5/s', other] : [])];
+    assert.deepEqual(declaredSkillDirs(root, ['./single', ...outside]), [join(root, 'skills'), join(root, 'single')]);
+    assert.deepEqual(declaredSkillDirs(root, '//203.0.113.5/s'), [join(root, 'skills')]);
+    assert.deepEqual(declaredSkillDirs(root, 42), [join(root, 'skills')]);
   });
 
   it('/installed/ids는 존재하지 않는 프로젝트 폴더를 400으로 거절한다', async () => {

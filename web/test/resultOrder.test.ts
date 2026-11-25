@@ -53,7 +53,12 @@ describe('검색 결과 순서·접기 (resultOrder.ts)', () => {
     const rows = foldResults(many, new Set(), new Set(), null);
     assert.deepEqual(rows.map((r) => r.item.name), ['a', 'b']);
     assert.deepEqual(rows[1].more, { repo: 'big/rea', count: 2 });
-    assert.equal(foldResults(many, new Set(['big/rea']), new Set(), null).length, 4);
+    assert.deepEqual(foldResults(many, new Set(['big/rea']), new Set(), null).map((r) => r.item.name), ['a', 'b', 'c', 'd']);
+    // opened, the folded ones come right after the card with the button, before what followed it: the search page
+    // shows them from there (on the next page when that card ended one)
+    const between = [...many.slice(0, 2), item('x', 'o/x'), ...many.slice(2)];
+    assert.deepEqual(foldResults(between, new Set(), new Set(), null).map((r) => r.item.name), ['a', 'b', 'x']);
+    assert.deepEqual(foldResults(between, new Set(['big/rea']), new Set(), null).map((r) => r.item.name), ['a', 'b', 'c', 'd', 'x']);
     // named like the query or downloaded: the lookup's results stay; the repo's other skills fold as anywhere else
     const lookup = [item('rea-a', 'big/rea'), item('main', 'big/rea', { installs: 11216 }), item('rea-b', 'big/rea'), ...['x', 'y', 'z'].map((x) => item(x, 'big/rea'))];
     const kept = foldResults(lookup, new Set(), new Set(), 'rea', repoMainSkill(lookup, 'rea'));

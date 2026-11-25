@@ -102,7 +102,7 @@ export function facetValuesOf(lookup: Lookup, skill: SkillRow, owners: OwnerFilt
   return {
     trust: trustTier(skill, plugin),
     category: categorize({ name: skill.name, description: skill.description ?? '', whenToUse: skill.when_to_use, marketplaceCategory: plugin?.category }),
-    method: planInstall(skill, plugin, lookup.marketplace(plugin?.marketplace)).method,
+    method: planInstall(skill, plugin, lookup).method,
     license: licenseValue(licenseOf(skill.repo)),
     run: runFeatures(flags, manualOnly(skill)),
     updatedAt: Number.isNaN(updated) ? null : updated,

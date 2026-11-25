@@ -5,7 +5,8 @@
 //
 // Network errors in a row (ENOTFOUND, ECONNREFUSED, ...) mean the PC is offline: network tasks wait, a cheap probe
 // asks every minute whether the network is back, and once it is, the tasks that failed or fell due meanwhile run at
-// once (P10: a start without network used to leave the marketplace sync for 24 hours).
+// once (P10: a start without network used to leave the marketplace sync for 24 hours). Once per backoff step: a task
+// that such a recovery ran again and that failed again waits for its backed-off time, not for the next recovery.
 //
 // The sync and collect jobs (jobs.ts, the ones with progress on screen) stay as they are; their runs are written to
 // task_runs too, as part of the task that started them or as runs of their own.
@@ -100,7 +101,7 @@ function setOffline(offline: boolean): void {
  * A request failed: counted when it is a network error (returns whether it was). Searches may report theirs too, so
  * the app notices sooner. {@link OFFLINE_AFTER} within 10 minutes and the app is offline. (A task that went well
  * does not count as reaching the network: some swallow their network errors, so only a probe or an explicit
- * {@link noteNetworkOk} brings the app back online.)
+ * {@link noteNetworkOk} brings the app back online. A probe that answered after a task's error starts the count over.)
  */
 export function noteNetworkError(err: unknown, now = Date.now()): boolean {
   if (!isNetworkError(err)) return false;
@@ -243,6 +244,8 @@ export class Scheduler {
   private readonly ownedJobs = new Map<string, string>();
   /** Jobs with a row of their own → the row. */
   private readonly jobRuns = new Map<string, number>();
+  /** Kinds whose latest run was started by a recovery: the next recovery leaves them to their backed-off time. */
+  private readonly ranOnRecovery = new Set<string>();
   private timers: Array<ReturnType<typeof setInterval>> = [];
   private probeTimer: ReturnType<typeof setInterval> | null = null;
   private stopNet: (() => void) | null = null;
@@ -345,10 +348,16 @@ export class Scheduler {
     return { runId: this.running.get(kind)!.runId, done };
   }
 
-  /** After a network error: one probe; no answer either and the app is offline (a second error is not waited for). */
+  /**
+   * After a network error: one probe; no answer either and the app is offline (a second error is not waited for).
+   * An answer starts the count over: the next error is not "the second in a row" (the host the task needs may be
+   * the only one out of reach).
+   */
   private async checkNetwork(): Promise<void> {
     const probe = this.opts.probe ?? (() => probeNetwork());
-    if (!(await probe().catch(() => false))) confirmOffline();
+    const ok = await probe().catch(() => false);
+    if (!ok) confirmOffline();
+    else if (!net.offline) net.streak = 0;
   }
 
   private startProbe(): void {
@@ -372,19 +381,27 @@ export class Scheduler {
     this.probeTimer = null;
   }
 
-  /** Back online: network tasks that failed or fell due while offline run now, not at their backed-off time. */
+  /**
+   * Back online: network tasks that failed or fell due while offline run now, not at their backed-off time. A task
+   * the previous recovery already ran again and that failed again is left to that time: github.com answering while
+   * the host the tasks need does not would otherwise run them at every probe (once a minute), never backing off.
+   */
   private onOnline(): void {
     this.stopProbe();
     if (!this.started) return;
     const now = this.now();
     for (const t of this.tasks()) {
       if (!t.network || t.manualOnly || this.running.has(t.kind)) continue;
-      if ((this.state(t.kind)?.fail_count ?? 0) > 0 || this.isDue(t, now)) void this.launch(t, 'schedule');
+      const failed = (this.state(t.kind)?.fail_count ?? 0) > 0;
+      if (!this.isDue(t, now) && !(failed && !this.ranOnRecovery.has(t.kind))) continue;
+      void this.launch(t, 'schedule');
+      this.ranOnRecovery.add(t.kind); // after launch(): its first line clears the mark
     }
   }
 
   /** Runs one task and writes the run; resolves with its status (never rejects). */
   launch(t: TaskDef, trigger: TaskTrigger): Promise<TaskRunStatus> {
+    this.ranOnRecovery.delete(t.kind); // any run starts a new step; onOnline marks its own after this
     const db = this.ctx.store.db;
     const startedMs = this.now();
     const runId = Number(

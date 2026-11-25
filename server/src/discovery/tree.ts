@@ -78,6 +78,21 @@ export class TreeIndex {
   }
 }
 
+const indexes = new WeakMap<object, TreeIndex>();
+
+/**
+ * The index of a tree, built once per tree object: the tree cache hands the same object to every caller, and a sync
+ * built one index per plugin of a repo. It lives and dies with that object; nothing may write to a shared index.
+ */
+export function treeIndexOf(tree: { entries: Iterable<{ path: string; size?: number | null; sha?: string | null }> }): TreeIndex {
+  let index = indexes.get(tree);
+  if (!index) {
+    index = new TreeIndex(tree.entries);
+    indexes.set(tree, index);
+  }
+  return index;
+}
+
 export const joinPath = (...parts: string[]) => parts.filter((p) => p !== '' && p !== '.').join('/');
 
 export const skillMdPath = (dir: string) => joinPath(dir, 'SKILL.md');

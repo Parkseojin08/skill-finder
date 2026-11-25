@@ -176,7 +176,7 @@ export function buildResultItem(a: {
 }): ResultItem {
   const { skill } = a;
   const plugin = a.lookup.plugin(skill.plugin_id);
-  const plan = planInstall(skill, plugin, a.lookup.marketplace(plugin?.marketplace));
+  const plan = planInstall(skill, plugin, a.lookup);
   const desc = skill.description ?? '';
   const { own, copies } = splitCopies(a.sources, skill.repo);
   const license = licenseValue(a.lookup.repoLicense?.(skill.repo) ?? null);

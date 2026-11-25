@@ -5,14 +5,16 @@
 // what changed with a new confirm dialog. A skill the skills CLI cannot pin (plan.ts skillsSource) is checked the
 // same way. Only `git ls-remote` (shell: false, validated repo and ref) is run; nothing from the repo is run.
 import { MARKETPLACE_JSON, parseMarketplace } from '../discovery/classifyRepo.ts';
+import { moveSkillsToCommit } from '../dedupe/rows.ts';
 import type { MarketplaceRow, PluginRow, SkillRow, Store } from '../db/store.ts';
-import type { Indexer, StoredPluginEntry } from '../indexer.ts';
+import { skillId, type Indexer, type StoredPluginEntry } from '../indexer.ts';
 import { trackIndexChanges } from '../search/indexGeneration.ts';
 import { lsRemote } from '../sources/gitTree.ts';
 import type { GitHub } from '../sources/github.ts';
 import { normalizeSource, resolveRelativeRoot, sourceColumns } from '../sources/pluginSource.ts';
-import { TreeIndex } from '../discovery/tree.ts';
+import { treeIndexOf } from '../discovery/tree.ts';
 import { sanitizeLine } from '../util/sanitize.ts';
+import { pluginSkillRows } from './installed.ts';
 import type { InstallPlan } from './plan.ts';
 import { isCommitSha, isRepo } from './validate.ts';
 
@@ -64,7 +66,10 @@ function changed(changes: CommitChange[], before: SkillRisk[], after: SkillRisk[
   return {
     ok: false,
     code: 'changedSinceScan',
-    message: '위험 검사를 한 뒤 저장소가 바뀌어 설치하지 않았습니다. 바뀐 내용을 다시 검사했으니 확인한 뒤 다시 설치하세요.',
+    // no commit moved: skills a plugin brings along had not been checked (R2-2)
+    message: changes.length
+      ? '위험 검사를 한 뒤 저장소가 바뀌어 설치하지 않았습니다. 바뀐 내용을 다시 검사했으니 확인한 뒤 다시 설치하세요.'
+      : '함께 설치되는 스킬 중 검사하지 않은 것이 있어 설치하지 않았습니다. 검사한 결과를 확인한 뒤 다시 설치하세요.',
     changes,
     before,
     after,
@@ -94,7 +99,7 @@ async function sameFolder(github: GitHub, plugin: PluginRow, repo: string, a: st
     const stored = (plugin.entry_json ? JSON.parse(plugin.entry_json) : null) as StoredPluginEntry | null;
     const src = normalizeSource(stored?.entry.source ?? JSON.parse(plugin.source_json), stored?.pluginRoot);
     if (src.kind !== 'relative') return null;
-    const root = resolveRelativeRoot(src.raw as string, stored?.pluginRoot ?? null, new TreeIndex(ta.entries));
+    const root = resolveRelativeRoot(src.raw as string, stored?.pluginRoot ?? null, treeIndexOf(ta));
     if (root == null) return null;
     const prefix = root ? `${root}/` : '';
     const files = (entries: Array<{ path: string; sha: string | null }>) => {
@@ -200,7 +205,18 @@ export async function recheckPlugin(store: Store, github: GitHub, indexer: Index
         if (!(await refreshEntry(store, github, plugin, mp, mpHead))) return false;
         const now = store.getPlugin(pluginId)!;
         entryChanged = entryOf(now) !== prevEntry;
-        if (!entryChanged && !changes.length) return true; // nothing that is installed moved
+        if (!entryChanged && !changes.length) {
+          // nothing that is installed moved. A plugin inside the marketplace holds the same folder at the head Claude
+          // Code installs from: its rows follow that commit, as the sync's B9 move does (D#346c, nothing downloaded),
+          // so the install's commit check and 설치됨 do not take it for another commit (R1-3)
+          if (relative) {
+            store.transaction(() => {
+              moveSkillsToCommit(store, pluginId, mpHead, null);
+              store.markPluginIndexed(pluginId, mpHead, now.signals_json ? JSON.parse(now.signals_json) : null, null);
+            });
+          }
+          return true;
+        }
         if (entryChanged && !changes.some((c) => c.what === 'marketplace')) changes.push({ what: 'marketplace', repo: mp.repo, checked: mp.commit_sha, now: mpHead });
         // an outside plugin whose entry now names another repo or ref: its head there
         const at = !relative && !isCommitSha(now.sha) && now.repo ? (now.repo === plugin.repo && now.ref === plugin.ref ? pluginHead : await head(now.repo, now.ref)) : null;
@@ -218,8 +234,8 @@ export async function recheckPlugin(store: Store, github: GitHub, indexer: Index
 }
 
 /**
- * A skill installed from its repo's head (the skills CLI install that cannot be pinned, or a plugin from a repo's
- * own marketplace): the head against the commit it was checked at; when it moved, that skill is read again there.
+ * A skill the skills CLI cannot pin, installed from its repo's head: the head against the commit it was checked at;
+ * when it moved, that skill is read again there.
  */
 export async function recheckRepoSkill(store: Store, indexer: Indexer, skill: SkillRow, head: HeadLookup = gitHead): Promise<Recheck> {
   if (!skill.repo || skill.dir_path == null) return { ok: true };
@@ -229,10 +245,56 @@ export async function recheckRepoSkill(store: Store, indexer: Indexer, skill: Sk
   const before = [risk(skill)];
   const changes: CommitChange[] = [{ what: 'skill', repo: skill.repo, checked: skill.ref, now }];
   try {
-    const row = await trackIndexChanges(store, () => indexer.indexSkillAt(skill.repo!, skill.dir_path!, now));
+    const [row] = await trackIndexChanges(store, () => indexer.indexSkillsAt(skill.repo!, now, [skill.dir_path!]));
     return changed(changes, before, row ? [risk(row)] : [], row ? {} : { gone: true });
   } catch (err) {
     return changed(changes, before, before, { error: String((err as Error).message ?? err).slice(0, 200) });
+  }
+}
+
+/**
+ * A plugin of the repo's own marketplace (`pl@mk`, no plugins row): `claude plugin install` brings every skill it
+ * lists at the repo's head (R1-4, R2-2), whether or not a search indexed it. Read from one snapshot of that head
+ * (R2-3): its skills checked at another commit, and the folders it lists that the index has not read at the head or
+ * whose row does not name it (R3-1: a folder another plugin lists too; a registered marketplace's row stays as it
+ * is). Anything new or changed stops the install once (409), so the retry's high-risk tick counts it; one no longer
+ * a skill there loses its row (kept, it would be read again and refused at every retry).
+ */
+async function recheckRepoPlugin(store: Store, indexer: Indexer, skill: SkillRow, plan: InstallPlan, head: HeadLookup): Promise<Recheck> {
+  const { name: marketplace, repo } = plan.marketplace!;
+  const id = plan.pluginId!;
+  const now = await head(repo, null);
+  if (!now) return unverified(repo);
+  const before = pluginSkillRows(store, id, repo);
+  const moved = before.filter((s) => s.ref !== now);
+  const changes: CommitChange[] = moved.length ? [{ what: 'skill', repo, checked: moved[0].ref, now }] : [];
+  try {
+    return await trackIndexChanges(store, async (): Promise<Recheck> => {
+      const listed = await indexer.repoPluginDirsAt(repo, now, marketplace, plan.pluginName!);
+      if (!listed) return changed(changes, before.map(risk), [], { gone: true });
+      const member = new Set(before.map((s) => s.id));
+      // a search's row of another commit, or one whose install plan does not name this plugin (another plugin listed
+      // the folder first before R3-1, or marketplace.json was not read): read at the head, it names every lister
+      const unread = (dir: string) => {
+        const row = store.getSkill(skillId(repo, dir));
+        return !row || (row.origin !== 'plugin' && (row.ref !== now || !member.has(row.id)));
+      };
+      const read = [...new Set([...moved.flatMap((s) => (s.dir_path == null ? [] : [s.dir_path])), ...listed.filter(unread)])];
+      const fresh = await indexer.indexSkillsAt(repo, now, read);
+      read.forEach((dir, i) => {
+        if (!fresh[i] && skillId(repo, dir) !== skill.id) store.deleteSkill(skillId(repo, dir));
+      });
+      const gone = !listed.includes(skill.dir_path ?? '') || read.some((dir, i) => dir === skill.dir_path && !fresh[i]);
+      const after = pluginSkillRows(store, id, repo).filter((s) => !gone || s.id !== skill.id);
+      const same = after.length === before.length && after.every((s) => before.some((b) => b.id === s.id));
+      if (!moved.length && !gone && same) return { ok: true };
+      return changed(changes, before.map(risk), after.map(risk), gone ? { gone: true } : {});
+    });
+  } catch (err) {
+    const error = String((err as Error).message ?? err).slice(0, 200);
+    if (moved.length) return changed(changes, before.map(risk), before.map(risk), { error });
+    // nothing moved, but what comes along could not be read: nothing is installed unchecked (as when git cannot be asked)
+    return { ok: false, code: 'unverified', message: `설치 직전에 ${repo}에서 함께 설치되는 스킬을 읽지 못해 설치하지 않았습니다. 네트워크를 확인한 뒤 다시 시도하세요. (${error})` };
   }
 }
 
@@ -240,7 +302,8 @@ export async function recheckRepoSkill(store: Store, indexer: Indexer, skill: Sk
 export function recheckInstall(ctx: { store: Store; github: GitHub; indexer: Indexer }, skill: SkillRow, plan: InstallPlan, head: HeadLookup = gitHead): Promise<Recheck> {
   if (plan.method === 'plugin') {
     if (plan.pluginId && ctx.store.getPlugin(plan.pluginId)) return recheckPlugin(ctx.store, ctx.github, ctx.indexer, plan.pluginId, head);
-    return recheckRepoSkill(ctx.store, ctx.indexer, skill, head);
+    // a plugin of the repo's own marketplace: every skill it lists in that repo comes along (R1-4, R2-2)
+    return recheckRepoPlugin(ctx.store, ctx.indexer, skill, plan, head);
   }
   if (plan.method === 'skills-cli' && !plan.pinnedRef) return recheckRepoSkill(ctx.store, ctx.indexer, skill, head);
   return Promise.resolve({ ok: true });

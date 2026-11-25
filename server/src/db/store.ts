@@ -105,6 +105,16 @@ export function clipOutput(text: string, max = 20_000): string {
   return `${text.slice(0, head)}\n…(중간 ${text.length - max}자 생략)…\n${text.slice(text.length - (max - head))}`;
 }
 
+/**
+ * listSkillsByInstallPlugin's query (marketplace, plugin, plugin). It is found through the partial index
+ * skills_install_market (R3-3) only while json_valid(install_json) is one of its AND terms and the marketplaceName
+ * json_extract is written as in the index; store.test.ts checks the plan of this very text.
+ */
+export const SKILLS_BY_INSTALL_PLUGIN_SQL = `SELECT * FROM skills WHERE json_valid(install_json)
+  AND json_extract(install_json, '$.marketplaceName') = ?
+  AND (json_extract(install_json, '$.pluginName') = ? OR EXISTS (SELECT 1 FROM json_each(install_json, '$.pluginNames') WHERE value = ?))
+  ORDER BY name`;
+
 export class Store {
   readonly db: Db;
   private cache = new Map<string, StatementSync>();
@@ -182,6 +192,10 @@ export class Store {
     );
   }
 
+  /**
+   * The outcome of a sync. `synced_at` is the last sync that worked (the list was read, or its head was unchanged):
+   * a failure only records the error, since the stale and never-synced warnings go by that time.
+   */
   updateMarketplaceSync(
     name: string,
     patch: { etag?: string | null; plugin_count?: number; commit_sha?: string | null; error?: string | null },
@@ -191,7 +205,7 @@ export class Store {
     this.run(
       'UPDATE marketplaces SET etag = ?, synced_at = ?, plugin_count = ?, commit_sha = ?, error = ? WHERE name = ?',
       patch.etag !== undefined ? patch.etag : cur.etag,
-      now(),
+      patch.error ? cur.synced_at : now(),
       patch.plugin_count ?? cur.plugin_count,
       patch.commit_sha !== undefined ? patch.commit_sha : cur.commit_sha,
       patch.error ?? null,
@@ -295,15 +309,11 @@ export class Store {
 
   /**
    * Skills of a plugin that lives in a repo's own marketplace (not one the app indexes): the generic skills whose
-   * install plan names that marketplace and plugin (install_json), so an install from it is not "색인에 없음".
+   * install plan names that marketplace and plugin (install_json: its pluginName, or one of the pluginNames of a
+   * folder several plugins list, R3-1), so an install from it is not "색인에 없음".
    */
   listSkillsByInstallPlugin(marketplace: string, plugin: string): SkillRow[] {
-    return this.all<SkillRow>(
-      `SELECT * FROM skills WHERE install_json IS NOT NULL
-       AND json_extract(install_json, '$.marketplaceName') = ? AND json_extract(install_json, '$.pluginName') = ? ORDER BY name`,
-      marketplace,
-      plugin,
-    );
+    return this.all<SkillRow>(SKILLS_BY_INSTALL_PLUGIN_SQL, marketplace, plugin, plugin);
   }
 
   listSkillsByPlugin(pluginId: string): SkillRow[] {
@@ -322,6 +332,11 @@ export class Store {
 
   findSkillsByRepo(repo: string): SkillRow[] {
     return this.all<SkillRow>('SELECT * FROM skills WHERE repo = ? COLLATE NOCASE', repo);
+  }
+
+  /** Whether any skill is indexed from this repo: one index lookup, where findSkillsByRepo builds every full row. */
+  hasSkillsInRepo(repo: string): boolean {
+    return !!this.get('SELECT 1 FROM skills WHERE repo = ? COLLATE NOCASE LIMIT 1', repo);
   }
 
   countSkills(): number {

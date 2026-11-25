@@ -9,7 +9,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { AppContext } from '../context.ts';
 import type { Store } from '../db/store.ts';
-import { agentFolders } from './agents.ts';
+import { agentFolders, installFolders } from './agents.ts';
 import { pathKey } from './installed.ts';
 import { isProjectDir } from './validate.ts';
 
@@ -179,31 +179,34 @@ export function listQuarantine(store: Store): QuarantineRow[] {
 }
 
 /**
- * A skill folder of the app's install places: directly inside one of agents.ts's skill folders for the scope (the
- * project's for a project that exists), with a plain folder name. Null for anything else, `..` and other spellings
- * included. Used for a restore's stored original_path and for the size asked before a delete or overwrite.
+ * A skill folder of the app's install places: directly inside one of agents.ts's skill folders for the scope, or one
+ * a skills CLI install writes (installFolders: Claude Code's under CLAUDE_CONFIG_DIR, R2-4, whose replaced folder is
+ * kept too), the project's for a project that exists, with a plain folder name. Null for anything else, `..` and other
+ * spellings included. Used for a restore's stored original_path and for the size asked before a delete or overwrite.
+ * `env`: as agents.ts claudeUserInstallDir takes it.
  */
-export function skillFolderTarget(scope: unknown, projectPath: string | null, path: unknown, home = homedir()): string | null {
+export function skillFolderTarget(scope: unknown, projectPath: string | null, path: unknown, home = homedir(), env?: NodeJS.ProcessEnv): string | null {
   if (typeof path !== 'string' || !path || path.length > 2000 || /[\0\r\n]/.test(path)) return null;
   if (scope !== 'user' && scope !== 'project') return null;
   if (scope === 'project' && !isProjectDir(projectPath)) return null;
   const target = resolve(path);
   const name = basename(target);
   if (!FOLDER_RE.test(name) || name.includes('..')) return null;
-  const roots = agentFolders(scope, scope === 'user' ? home : projectPath!).map((f) => pathKey(resolve(f.dir)));
+  const root = scope === 'user' ? home : projectPath!;
+  const roots = [...agentFolders(scope, root), ...installFolders(scope, root, env)].map((f) => pathKey(resolve(f.dir)));
   return roots.includes(pathKey(dirname(target))) ? target : null;
 }
 
 export type RestoreResult = { ok: true; path: string } | { ok: false; status: 400 | 404 | 409 | 500; error: string };
 
 /** Copies a kept folder back where it was, only when nothing is there now; the kept copy is then removed. */
-export async function restoreQuarantine(store: Store, dataDir: string, id: number, home = homedir()): Promise<RestoreResult> {
+export async function restoreQuarantine(store: Store, dataDir: string, id: number, home = homedir(), env?: NodeJS.ProcessEnv): Promise<RestoreResult> {
   const row = store.db.prepare('SELECT * FROM quarantine WHERE id = ?').get(id) as QuarantineRow | undefined;
   if (!row) return { ok: false, status: 404, error: '보관한 항목을 찾을 수 없습니다' };
   if (row.restored_at) return { ok: false, status: 409, error: '이미 되돌린 항목입니다' };
   if (!inQuarantine(dataDir, row.stored_path) || !existsSync(row.stored_path)) return { ok: false, status: 404, error: '보관한 복사본이 없습니다(30일이 지났거나 지워짐)' };
   // where it goes is checked again: the stored path must still be one of the install places
-  const target = skillFolderTarget(row.scope, row.project_path, row.original_path, home);
+  const target = skillFolderTarget(row.scope, row.project_path, row.original_path, home, env);
   if (!target) return { ok: false, status: 400, error: '원래 위치가 지금은 허용된 설치 위치가 아니라 되돌리지 않았습니다' };
   if (await lstat(target).catch(() => null)) {
     return { ok: false, status: 409, error: `원래 위치(${target})에 이미 같은 이름의 폴더가 있어 되돌리지 않았습니다. 그 폴더를 지우거나 옮긴 뒤 다시 되돌리세요.` };

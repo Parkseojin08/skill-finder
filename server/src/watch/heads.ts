@@ -2,7 +2,7 @@
 // indexed at are indexed again, so installed and favorite skills compare against current text (F6) and their
 // changes are written as notices (F7). Registered with the scheduler by the platform piece (see the stage-2 report).
 import type { AppContext } from '../context.ts';
-import { installedPluginEntries, scanInstalledSkills } from '../install/installed.ts';
+import { installedPluginEntries, installedSkillIds } from '../install/installed.ts';
 import { isProjectDir } from '../install/validate.ts';
 import { searchActivity } from '../search/activity.ts';
 import { trackIndexChanges } from '../search/indexGeneration.ts';
@@ -44,16 +44,15 @@ type Target = { repo: string; tier: 'installed' | 'favorite' | 'recent' | 'rest'
  */
 async function scanInstalled(ctx: AppContext, home?: string): Promise<{ skillIds: string[]; pluginIds: string[] }> {
   const { store } = ctx;
-  const skillIds: string[] = [];
   const projects = new Set<string>();
   for (const p of store.listInstalledProjects(20)) projects.add(p);
   const def = getSettings(store).defaultProjectPath;
   if (isProjectDir(def)) projects.add(def);
-  const rows = [
-    ...(await scanInstalledSkills(store, 'user', null, undefined, { agents: 'claude', home })),
-    ...(await Promise.all([...projects].map((p) => scanInstalledSkills(store, 'project', p, undefined, { agents: 'claude', home }).catch(() => [])))).flat(),
+  // ids only (SKILL.md alone, the same matching as the full scan): no file listing, risk rules or token count
+  const skillIds = [
+    ...(await installedSkillIds(store, 'user', null, { agents: 'claude', home })),
+    ...(await Promise.all([...projects].map((p) => installedSkillIds(store, 'project', p, { agents: 'claude', home }).catch(() => [] as string[])))).flat(),
   ];
-  for (const r of rows) if (r.skillId) skillIds.push(r.skillId);
   const plugins = installedPluginEntries(home);
   const pluginIds = [...new Set(plugins.map((p) => p.id))];
   return { skillIds, pluginIds };
@@ -155,12 +154,19 @@ export async function runRepoHeadWatch(ctx: AppContext, opts: HeadWatchOptions =
           continue;
         }
         try {
-          const r = await ctx.indexer.indexRepo(repo, { unchangedSince: indexedAt });
+          // the watched folders are read even where the whole-repo list passes them over (its caps, its same-name
+          // rule, a marketplace layout listing plugin folders only), so their rows are current at the new commit
+          const alsoDirs = (watched.get(key)?.skillIds ?? []).flatMap((id) => {
+            const row = store.getSkill(id);
+            return row?.origin === 'generic' && row.dir_path != null ? [row.dir_path] : [];
+          });
+          const r = await ctx.indexer.indexRepo(repo, { unchangedSince: indexedAt, alsoDirs });
           if (r.unchanged) counts.unchanged++;
           else counts.reindexed++;
           if (r.sha) {
             heads[key] = r.sha;
-            // a watched skill the new commit no longer has keeps its row while installed: it is gone from the repo
+            // so a watched row still at another commit is gone from the repo or no longer installable there (its row
+            // is kept while installed)
             for (const id of watched.get(key)?.skillIds ?? []) {
               const row = store.getSkill(id);
               if (row?.origin === 'generic' && row.ref !== r.sha) vanished.add(id);

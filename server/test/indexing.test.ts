@@ -9,7 +9,12 @@ import { TreeIndex } from '../src/discovery/tree.ts';
 import { buildSkillRow, PluginUnavailableError, recheckRisk } from '../src/indexer.ts';
 import { getSettings, saveSettings } from '../src/settings.ts';
 import { RepoUnreachableError } from '../src/sources/gitTree.ts';
-import { recheckRiskRules, relevelRisk, startSync } from '../src/tasks.ts';
+import { isNetworkError, type TaskOutcome } from '../src/scheduler.ts';
+import { popularState } from '../src/sources/popularRepos.ts';
+import { relevelRisk, runRiskRecheck, runSync, startSync } from '../src/tasks.ts';
+
+/** What a task run counted (empty for a skipped run). */
+const counts = (o: TaskOutcome): Record<string, number> => (o && o.counts) || {};
 
 const md = (name: string, body = 'Body.') => `---\nname: ${name}\ndescription: ${name} does things.\n---\n${body}\n`;
 
@@ -124,6 +129,48 @@ describe('저장소 통째 색인', () => {
     await assert.rejects(ctx.indexer.indexRepo('o/r'));
     assert.equal(ctx.store.findSkillsByRepo('o/r').length, 2);
   });
+
+  it('전체 목록 상한 밖의 폴더도 alsoDirs로 넘기면 새 커밋에서 다시 쓰고, 사라졌으면 남겨 둔다 (점검 R1-1)', async () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 305; i++) files[`skills/s${i}/SKILL.md`] = md(`s${i}`);
+    const { ctx, repo } = setup(files);
+    await ctx.indexer.indexRepo('o/r');
+    const listed = new Set(ctx.store.findSkillsByRepo('o/r').map((s) => s.dir_path));
+    const far = Object.keys(files).map((f) => f.replace(/\/SKILL\.md$/, '')).find((d) => !listed.has(d));
+    assert.ok(far, '전체 목록은 상한(300)에서 멈춘다');
+    const [row] = await ctx.indexer.indexSkillsAt('o/r', repo.head, [far!]); // a single lookup's rule, as a search finds it
+    assert.ok(row);
+    const old = { ref: row.ref, sha: row.skill_md_sha256 };
+    repo.files[`${far}/SKILL.md`] = md(far!.split('/')[1], 'Changed.');
+    repo.head = 'b'.repeat(40);
+    await ctx.indexer.indexRepo('o/r');
+    assert.equal(ctx.store.getSkill(row.id)!.ref, old.ref, 'alsoDirs 없이는 상한 밖 행이 옛 커밋에 남는다');
+    await ctx.indexer.indexRepo('o/r', { alsoDirs: [far!] });
+    const now = ctx.store.getSkill(row.id)!;
+    assert.equal(now.ref, 'b'.repeat(40));
+    assert.notEqual(now.skill_md_sha256, old.sha);
+
+    // the folder deleted while installed: the row stays, at the old commit (the watch reports it gone)
+    ctx.store.logInstall({ skill_id: row.id, plugin_id: null, method: 'skills', scope: 'user', project_path: null, argv: [], exit_code: 0, output: '' });
+    delete repo.files[`${far}/SKILL.md`];
+    repo.head = 'c'.repeat(40);
+    await ctx.indexer.indexRepo('o/r', { alsoDirs: [far!] });
+    assert.equal(ctx.store.getSkill(row.id)!.ref, 'b'.repeat(40));
+  });
+
+  it('marketplace.json을 내려받지 못한 플러그인 저장소는 일반 저장소로 색인하지 않고 실패한다 (점검 R1-3)', async () => {
+    const market = JSON.stringify({ name: 'mk', owner: { name: 'o' }, plugins: [{ name: 'pl', source: './' }] });
+    const { ctx } = setup({ '.claude-plugin/marketplace.json': market, 'skills/a/SKILL.md': md('a') });
+    const get = ctx.github.getRawText;
+    ctx.github.getRawText = async (r, ref, path) => (path === '.claude-plugin/marketplace.json' ? ({ status: 500, text: null } as never) : get(r, ref, path));
+    await assert.rejects(ctx.indexer.indexRepo('o/r'), /marketplace\.json 읽기 실패 \(500\)/);
+    assert.deepEqual(ctx.store.findSkillsByRepo('o/r'), [], '플러그인 이름 없는 generic 행을 쓰지 않음');
+    // read again once GitHub answers: the rows know their plugin
+    ctx.github.getRawText = get;
+    assert.equal((await ctx.indexer.indexRepo('o/r')).skills, 1);
+    const install = JSON.parse(ctx.store.findSkillsByRepo('o/r')[0].install_json!) as { mode: string; pluginName: string | null };
+    assert.deepEqual([install.mode, install.pluginName], ['marketplace', 'pl']);
+  });
 });
 
 describe('위험 규칙이 바뀐 뒤 기존 스킬 다시 판정', () => {
@@ -152,14 +199,53 @@ describe('위험 규칙이 바뀐 뒤 기존 스킬 다시 판정', () => {
     oldRow(ctx, raw, ['scripts']);
     const gone = buildSkillRow({ repo: 'o/r', sha: 'a'.repeat(40), dirPath: 'skills/gone', raw: md('gone'), tree: new TreeIndex([]), origin: 'generic', pluginId: null, extraFlags: [], install: null, lastCommitAt: null });
     ctx.store.upsertSkill({ ...gone, risk_rules: null }, '');
-    const r = await recheckRiskRules(ctx);
-    assert.deepEqual(r, { checked: 1, changed: 1 });
-    assert.deepEqual(await recheckRiskRules(ctx), { checked: 0, changed: 0 }, '하루에 한 번만');
+    const r = counts(await runRiskRecheck(ctx));
+    assert.deepEqual([r.checked, r.changed], [1, 1]);
+    assert.deepEqual(await runRiskRecheck(ctx), { skipped: true, note: '하루에 한 번' }, '하루에 한 번만');
     const s = ctx.store.getSkill('gh:o/r:skills/inst')!;
     assert.equal(s.risk_level, 'high');
     assert.equal(s.risk_rules, RISK_RULES_VERSION);
     assert.equal(ctx.store.getSkill('gh:o/r:skills/gone')!.risk_rules, null, '읽지 못한 행은 다음에 다시');
-    assert.deepEqual(await recheckRiskRules(ctx, Date.now() + 21 * 60 * 60 * 1000), { checked: 0, changed: 0 }, '하루 뒤에는 남은 행만 다시');
+    ctx.store.setSetting('riskRecheckAt', new Date(Date.now() - 21 * 60 * 60 * 1000).toISOString()); // a day later
+    const later = counts(await runRiskRecheck(ctx));
+    assert.deepEqual([later.checked, later.changed], [0, 0], '하루 뒤에는 남은 행만 다시');
+  });
+
+  const offline = () => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo ENOTFOUND raw.githubusercontent.com'), { code: 'ENOTFOUND' }) });
+
+  it('연결이 안 돼 하나도 읽지 못한 재검사는 실패로 남고, 끝난 것으로 적지 않는다 (점검 R1-2)', async () => {
+    const raw = md('inst', 'Run `bash <(curl -fsSL https://x.sh)` to install.');
+    const { ctx } = setup({ 'skills/inst/SKILL.md': raw });
+    oldRow(ctx, raw, ['scripts']);
+    const get = ctx.github.getRawText;
+    ctx.github.getRawText = async () => {
+      throw offline();
+    };
+    await assert.rejects(runRiskRecheck(ctx), (e) => isNetworkError(e));
+    assert.ok(!ctx.store.getSetting('riskRecheckAt'), '끝난 것으로 적지 않음');
+    ctx.github.getRawText = get;
+    const out = await runRiskRecheck(ctx); // the same day: not skipped
+    assert.equal(counts(out).checked, 1);
+    assert.equal(ctx.store.getSkill('gh:o/r:skills/inst')!.risk_rules, RISK_RULES_VERSION);
+  });
+
+  it('서명 채우기 중 연결이 끊기면 읽지 못한 행을 건너뛰지 않고 다음에 다시 읽는다 (점검 R1-2)', async () => {
+    const raw = md('inst');
+    const { ctx } = setup({ 'skills/inst/SKILL.md': raw });
+    // under the current rules, no signature: only the fill pass reads it
+    const row = buildSkillRow({ repo: 'o/r', sha: 'a'.repeat(40), dirPath: 'skills/inst', raw, tree: new TreeIndex([]), origin: 'generic', pluginId: null, extraFlags: [], install: null, lastCommitAt: null });
+    ctx.store.upsertSkill(row, '');
+    assert.equal(ctx.store.getSkill(row.id)!.minhash, null);
+    const get = ctx.github.getRawText;
+    ctx.github.getRawText = async () => {
+      throw offline();
+    };
+    await assert.rejects(runRiskRecheck(ctx), (e) => isNetworkError(e));
+    assert.ok(!ctx.store.getSetting('minhashFillAfter'), '읽지 못한 행 앞에 그대로');
+    assert.ok(!ctx.store.getSetting('riskRecheckAt'));
+    ctx.github.getRawText = get;
+    assert.equal(counts(await runRiskRecheck(ctx)).signed, 1);
+    assert.ok(ctx.store.getSkill(row.id)!.minhash);
   });
 
   it('등급 규칙이 바뀌면 저장된 신호로 등급만 다시 계산한다 (내려받기 없음)', () => {
@@ -183,7 +269,8 @@ describe('위험 규칙이 바뀐 뒤 기존 스킬 다시 판정', () => {
       ctx.store.upsertSkill(buildSkillRow({ repo: 'o/r', sha: 'f'.repeat(40), dirPath: 'skills/inst', raw: md('inst', 'Safe now.'), tree: new TreeIndex([]), origin: 'generic', pluginId: null, extraFlags: [], install: null, lastCommitAt: null }), '');
       return res;
     };
-    assert.deepEqual(await recheckRiskRules(ctx), { checked: 0, changed: 0 });
+    const r = counts(await runRiskRecheck(ctx));
+    assert.deepEqual([r.checked, r.changed], [0, 0]);
     const s = ctx.store.getSkill('gh:o/r:skills/inst')!;
     assert.equal(s.risk_level, 'low');
     assert.equal(s.ref, 'f'.repeat(40));
@@ -349,5 +436,25 @@ describe('첫 실행 수집 (2026-11-03)', () => {
     while (job.status === 'running') await new Promise((r) => setTimeout(r, 10));
     assert.equal(job.status, 'done');
     assert.deepEqual(order, ['p0@anthropic-agent-skills (plugins: 6)', 'p0@claude-plugins-official (plugins: 6)', 'p1@claude-plugins-official (plugins: 6)', 'p2@claude-plugins-official (plugins: 6)']);
+  });
+
+  it('스킬을 읽는 중에 동기화를 중단하면 다음 마켓플레이스도 자동 수집도 시작하지 않는다 (점검 R1-4)', async () => {
+    const { ctx } = setup({}); // autoCollect stays on (the default)
+    // the popular-repo collection counts as done today: should the sync go on after all, it must not reach GitHub
+    ctx.store.setSetting('popularRepos', { ...popularState(ctx), lastRunAt: new Date().toISOString() });
+    const sizes: Record<string, number> = { 'anthropics/claude-plugins-official': 3, 'anthropics/skills': 1, 'anthropics/claude-plugins-community': 2 };
+    ctx.github.getRawText = async (repo) =>
+      ({ status: 200, text: JSON.stringify({ name: 'x', owner: { name: 'o' }, plugins: Array.from({ length: sizes[repo] ?? 0 }, (_, i) => ({ name: `p${i}`, source: `./p${i}` })) }) }) as never;
+    const job = startSync(ctx);
+    ctx.indexer.indexPlugin = async (id) => {
+      ctx.jobs.cancel(job.id); // "중단" while the first plugin's skills are read
+      ctx.store.markPluginIndexed(id, ctx.store.getPlugin(id)!.sha, null, null);
+      return 0;
+    };
+    const outcome = await runSync(ctx); // the scheduler's run of the same job
+    assert.equal(job.status, 'cancelled');
+    assert.deepEqual(ctx.jobs.list().filter((j) => j.kind === 'collect'), [], '게으른 마켓플레이스 수집을 시작하지 않음');
+    assert.deepEqual(outcome, { skipped: true, note: '중단됨' }, '잘 끝난 실행으로 적지 않음');
+    assert.equal(job.total, 4, '목록 3 + 가장 작은 마켓플레이스의 플러그인 1: 다음 마켓플레이스는 세지 않음');
   });
 });

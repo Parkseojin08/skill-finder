@@ -160,4 +160,15 @@ export const MIGRATIONS: string[] = [
   CREATE TABLE repo_stars_daily (full_name TEXT NOT NULL, day TEXT NOT NULL, stars INTEGER NOT NULL,
     PRIMARY KEY (full_name, day));
   `,
+  // A repo's own marketplace's skills by the marketplace their install plan names (R3-3, store.ts
+  // SKILLS_BY_INSTALL_PLUGIN_SQL): each plugin on 설치됨 and each install of one scanned the whole table. Partial, so a
+  // row whose install_json is not JSON stays out of it (the index is built, and the query does not fail on it).
+  `
+  CREATE INDEX skills_install_market ON skills(json_extract(install_json, '$.marketplaceName')) WHERE json_valid(install_json);
+  `,
+  // Official and partner skills of the same name for the source card (R2-2, dedupe/sourceCard.ts OFFICIAL_TWINS_SQL):
+  // each skill page scanned the whole table. The expression must stay the query's own, as written there.
+  `
+  CREATE INDEX skills_name_key ON skills(lower(replace(replace(name, '_', '-'), ' ', '-')));
+  `,
 ];

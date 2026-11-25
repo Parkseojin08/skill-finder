@@ -34,11 +34,13 @@ export function parseJsonArray(stdout: string): unknown[] | null {
 
 const FAILURE_OUTCOMES = /fail|error|refus|denied|reject|not.?found|cancel/i;
 
+/** `claude`: how Claude Code is run (tests pass a stand-in: CI has no Claude Code, R1-10). */
 export async function executeInstall(
   plan: InstallPlan,
   steps: InstallStep[],
   log: InstallLog,
   env: NodeJS.ProcessEnv,
+  claude: typeof runClaude = runClaude,
 ): Promise<InstallOutcome> {
   const argv: string[][] = [];
   let output = '';
@@ -49,13 +51,13 @@ export async function executeInstall(
   const exec = async (step: InstallStep) => {
     argv.push([step.file, ...step.args]);
     log(`$ ${step.display}`, 'info');
-    if (step.file === 'claude') return runClaude(step.args, { cwd: step.cwd, env, timeoutMs: 5 * 60_000, onLine });
+    if (step.file === 'claude') return claude(step.args, { cwd: step.cwd, env, timeoutMs: 5 * 60_000, onLine });
     return run(process.execPath, step.args, { cwd: step.cwd, env, timeoutMs: 5 * 60_000, onLine });
   };
 
   for (const step of steps) {
     if (step.kind === 'ensure-marketplace') {
-      const list = await runClaude(['plugin', 'marketplace', 'list', '--json'], { env, timeoutMs: 60_000 });
+      const list = await claude(['plugin', 'marketplace', 'list', '--json'], { env, timeoutMs: 60_000 });
       const entries = (parseJsonArray(list.stdout) ?? []) as Array<{ name?: string; repo?: string }>;
       const { name, repo } = plan.marketplace!;
       const same = entries.find((e) => e.name === name);

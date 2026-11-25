@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { createContext } from '../src/bootstrap.ts';
 import { openDb } from '../src/db/index.ts';
-import { Store, clipOutput } from '../src/db/store.ts';
+import { SKILLS_BY_INSTALL_PLUGIN_SQL, Store, clipOutput } from '../src/db/store.ts';
+import { OFFICIAL_TWINS_SQL } from '../src/dedupe/sourceCard.ts';
 import { TreeIndex } from '../src/discovery/tree.ts';
 import { buildSkillRow, writeSkillRow } from '../src/indexer.ts';
 
@@ -16,6 +17,46 @@ describe('DB 인덱스', () => {
     assert.match(plan('SELECT * FROM skills WHERE repo = ? COLLATE NOCASE'), /USING INDEX skills_repo_nocase/);
     assert.match(plan('SELECT * FROM repos WHERE full_name = ? COLLATE NOCASE'), /USING INDEX repos_full_name_nocase/);
     assert.match(plan("SELECT * FROM skills WHERE lower(substr(repo, instr(repo, '/') + 1)) = ?"), /USING INDEX skills_repo_tail/);
+    // R3-3: a repo's own marketplace's plugin, on 설치됨 and at each install of it, without scanning every row
+    assert.match(plan(SKILLS_BY_INSTALL_PLUGIN_SQL), /USING INDEX skills_install_market/);
+    // R2-2: the source card's same-name official skills, on each skill page (two parameters)
+    const twins = (db.prepare(`EXPLAIN QUERY PLAN ${OFFICIAL_TWINS_SQL}`).all('pdf', 'x') as Array<{ detail: string }>).map((r) => r.detail).join(' | ');
+    assert.match(twins, /USING INDEX skills_name_key/);
+  });
+
+  it('install_json이 JSON이 아닌 행이 있어도 플러그인 스킬 조회는 멈추지 않는다 (R3-3)', () => {
+    const store = new Store(openDb(':memory:'));
+    const row = (dir: string, install: string | null) => ({
+      ...buildSkillRow({ repo: 'o/r', sha: 'a'.repeat(40), dirPath: dir, raw: `---\nname: ${dir}\ndescription: ${dir} does things.\n---\n`, tree: new TreeIndex([]), origin: 'generic', pluginId: null, extraFlags: [], install: null, lastCommitAt: null }),
+      install_json: install,
+    });
+    const info = (pluginName: string, more: object = {}) => JSON.stringify({ mode: 'marketplace', marketplaceName: 'mk', marketplaceRepo: 'o/r', pluginName, signals: null, ...more });
+    store.upsertSkill(row('bad', 'not json'), '');
+    store.upsertSkill(row('one', info('p1')), '');
+    store.upsertSkill(row('shared', info('p1', { pluginNames: ['p1', 'p2'] })), '');
+    store.upsertSkill(row('two', info('p2')), '');
+    store.upsertSkill(row('plain', null), '');
+    assert.deepEqual(store.listSkillsByInstallPlugin('mk', 'p1').map((s) => s.name), ['one', 'shared']);
+    assert.deepEqual(store.listSkillsByInstallPlugin('mk', 'p2').map((s) => s.name), ['shared', 'two'], '여러 플러그인이 나열한 폴더는 그 모두의 것 (R3-1)');
+    assert.deepEqual(store.listSkillsByInstallPlugin('other', 'p1'), []);
+  });
+});
+
+describe('마켓플레이스 동기화 시각 (점검 R1-3)', () => {
+  it('실패한 동기화는 오류만 적고 synced_at(마지막으로 된 동기화)은 그대로 둔다', () => {
+    const store = new Store(openDb(':memory:'));
+    store.upsertMarketplace({ name: 'mk', repo: 'o/market', enabled: true, index_mode: 'lazy' });
+    store.updateMarketplaceSync('mk', { error: '저장소를 찾을 수 없습니다: o/market' });
+    assert.equal(store.getMarketplace('mk')!.synced_at, null, '한 번도 안 된 동기화가 된 것처럼 보이지 않음');
+    store.updateMarketplaceSync('mk', { commit_sha: 'a'.repeat(40) });
+    store.db.prepare("UPDATE marketplaces SET synced_at = '2026-01-01T00:00:00.000Z' WHERE name = 'mk'").run();
+    store.updateMarketplaceSync('mk', { error: '저장소를 찾을 수 없습니다: o/market' });
+    const failed = store.getMarketplace('mk')!;
+    assert.deepEqual([failed.synced_at, failed.error, failed.commit_sha], ['2026-01-01T00:00:00.000Z', '저장소를 찾을 수 없습니다: o/market', 'a'.repeat(40)]);
+    store.updateMarketplaceSync('mk', {}); // head unchanged: a sync that worked
+    const ok = store.getMarketplace('mk')!;
+    assert.ok(ok.synced_at! > '2026-01-01T00:00:00.000Z');
+    assert.equal(ok.error, null);
   });
 });
 

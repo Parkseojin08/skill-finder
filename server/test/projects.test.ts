@@ -387,4 +387,23 @@ describe('라우트 (임시 홈 폴더, 읽기 전용)', () => {
     assert.equal(list.usageOn, true);
     assert.deepEqual(p.usage, { unused30d: 1, lastUsed: today });
   });
+
+  it('/projects: 플러그인 MCP는 전체에, 이 폴더용 플러그인 것만 프로젝트 몫에; 폴더마다 자기 설정', async () => {
+    const h = join(root, 'home-plug');
+    const pA = join(root, 'pA');
+    const pB = join(root, 'pB');
+    mkdirSync(pA, { recursive: true });
+    write(join(h, '.claude', 'plugins', 'installed_plugins.json'), json({ plugins: { 'u@m': [{ scope: 'user', installPath: join(h, 'p', 'u') }], 'own@m': [{ scope: 'project', projectPath: pA, installPath: join(h, 'p', 'own') }] } }));
+    write(join(h, '.claude', 'settings.json'), json({ enabledPlugins: { 'u@m': true, 'own@m': true } }));
+    write(join(h, 'p', 'u', '.mcp.json'), json({ usrv: { command: 'node', args: ['u.js'] } }));
+    write(join(h, 'p', 'own', '.mcp.json'), json({ osrv: { command: 'node', args: ['o.js'] } }));
+    write(join(pB, '.claude', 'settings.local.json'), json({ enabledPlugins: { 'u@m': false } }));
+    write(join(h, '.claude.json'), json({ projects: { [pA.replace(/\\/g, '/')]: {}, [pB.replace(/\\/g, '/')]: {} } }));
+    const list = await listProjects(ctx.store, { home: h }, true);
+    const at = (dir: string) => list.projects.find((x) => x.path.toLowerCase() === dir.toLowerCase())!;
+    assert.deepEqual(at(pA).mcp, { project: 1, total: 2 });
+    assert.equal(at(pA).plugins.enabled, 2);
+    assert.deepEqual(at(pB).mcp, { project: 0, total: 0 });
+    assert.equal(at(pB).plugins.enabled, 0);
+  });
 });

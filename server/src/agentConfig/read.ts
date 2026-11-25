@@ -8,7 +8,7 @@ import { basename, join, relative, resolve, sep } from 'node:path';
 import { extractSkillMeta } from '../analyze/frontmatter.ts';
 import { skillRiskFlags, type RiskFlag } from '../analyze/risk.ts';
 import { runConfigCommands } from '../indexer.ts';
-import { pathKey } from '../install/installed.ts';
+import { pathKey, pathWithin } from '../install/installed.ts';
 import { textFileFlags } from '../install/scan.ts';
 import { MAX_FILE_BYTES } from '../util/textFiles.ts';
 import { maskArgs, maskLine, unpinnedRunner, urlHost, type Unpinned } from './commands.ts';
@@ -167,6 +167,8 @@ type Collector = {
   permissions: PermRow[];
   components: ComponentRow[];
   truncated: boolean;
+  only?: ReadOptions['only'];
+  memo?: ReadMemo;
 };
 
 function push<T>(c: Collector, list: T[], row: T): void {
@@ -174,27 +176,42 @@ function push<T>(c: Collector, list: T[], row: T): void {
   else list.push(row);
 }
 
-/** Reads one config file and records how it went; the parsed value, or null. */
-async function openConfig(c: Collector, agent: AgentKey, path: string, scope: ConfigScope, kind: 'json' | 'toml', plugin?: string): Promise<{ value: unknown; t: Text; tableLines?: Map<string, number> } | null> {
+/** A config file read and parsed, or how it failed. The parsed value is only read by the callers, never changed. */
+type Loaded = { value: unknown; t: Text; tableLines?: Map<string, number> } | { fail: Pick<FileState, 'state' | 'reason' | 'detail'> };
+/** Files already read during one list build (projects/list.ts), by kind and path: ~/.claude.json once, not per project. */
+export type ReadMemo = Map<string, Promise<Loaded>>;
+
+async function loadConfig(path: string, kind: 'json' | 'toml'): Promise<Loaded> {
   const r = await readText(path);
-  const base: FileState = { agent, path, scope, ...(plugin ? { plugin } : {}), state: 'read' };
-  if (!('text' in r)) {
-    c.files.push({ ...base, ...r });
-    return null;
-  }
+  if (!('text' in r)) return { fail: r };
   try {
     if (kind === 'toml') {
       const { data, tableLines } = parseToml(r.text);
-      c.files.push(base);
       return { value: data, t: textIndex(r.text), tableLines };
     }
-    const value = JSON.parse(stripJsonComments(r.text)) as unknown;
-    c.files.push(base);
-    return { value, t: textIndex(r.text) };
+    return { value: JSON.parse(stripJsonComments(r.text)) as unknown, t: textIndex(r.text) };
   } catch (err) {
-    c.files.push({ ...base, state: 'unreadable', reason: 'format', detail: err instanceof TomlError ? `line ${err.line}` : undefined });
+    return { fail: { state: 'unreadable', reason: 'format', detail: err instanceof TomlError ? `line ${err.line}` : undefined } };
+  }
+}
+
+/** Reads one config file and records how it went; the parsed value, or null. */
+async function openConfig(c: Collector, agent: AgentKey, path: string, scope: ConfigScope, kind: 'json' | 'toml', plugin?: string): Promise<{ value: unknown; t: Text; tableLines?: Map<string, number> } | null> {
+  const key = `${kind}\0${path}`;
+  let hit = c.memo?.get(key);
+  if (!hit) {
+    hit = loadConfig(path, kind);
+    c.memo?.set(key, hit);
+  }
+  const r = await hit;
+  const base: FileState = { agent, path, scope, ...(plugin ? { plugin } : {}), state: 'read' };
+  if ('fail' in r) {
+    c.files.push({ ...base, ...r.fail });
     return null;
   }
+  c.files.push(base);
+  // a Text of its own: lineOf moves the cursor (the line index is shared)
+  return { value: r.value, t: { text: r.t.text, lineAt: r.t.lineAt, cursor: 0 }, tableLines: r.tableLines };
 }
 
 function commandRow(kind: RunKind, name: string, program: string | null, args: string[], source: Source, extra: Partial<RunRow> = {}): RunRow {
@@ -322,6 +339,8 @@ type ClaudeSettings = {
   enabledMcpjson: string[];
   disabledMcpjson: string[];
   disableAllHooks: boolean;
+  /** The disableAllHooks row of the file whose value is in force. */
+  hooksOffRow?: PermRow;
 };
 
 const HELPERS = ['apiKeyHelper', 'awsCredentialExport', 'awsAuthRefresh', 'otelHeadersHelper'];
@@ -352,9 +371,18 @@ async function claudeSettings(c: Collector, path: string, scope: ConfigScope, ou
     if (typeof s.permissions.defaultMode === 'string') permRow(c, 'defaultMode', s.permissions.defaultMode, src, r.t);
     for (const v of strings(s.permissions.additionalDirectories)) permRow(c, 'directory', v, src, r.t);
   }
-  if (s.disableAllHooks === true) {
-    out.disableAllHooks = true;
-    push(c, c.permissions, { kind: 'disableAllHooks', value: 'true', note: null, flags: [], source: { ...src, line: lineOf(r.t, keyNeedle('disableAllHooks')) } });
+  if (typeof s.disableAllHooks === 'boolean') {
+    // the last file that names it wins (user, then project, then local), as for the other switches
+    if (out.hooksOffRow) {
+      const i = c.permissions.indexOf(out.hooksOffRow);
+      if (i >= 0) c.permissions.splice(i, 1);
+      out.hooksOffRow = undefined;
+    }
+    out.disableAllHooks = s.disableAllHooks;
+    if (s.disableAllHooks) {
+      out.hooksOffRow = { kind: 'disableAllHooks', value: 'true', note: null, flags: [], source: { ...src, line: lineOf(r.t, keyNeedle('disableAllHooks')) } };
+      push(c, c.permissions, out.hooksOffRow);
+    }
   }
   if (isObj(s.enabledPlugins)) Object.assign(out.enabledPlugins, s.enabledPlugins);
   if (typeof s.enableAllProjectMcpServers === 'boolean') out.enableAllProjectMcpServers = s.enableAllProjectMcpServers;
@@ -406,15 +434,23 @@ async function componentRows(c: Collector, kind: 'agent' | 'command', dir: strin
 /** The map of servers in an `.mcp.json`-like file: under `mcpServers`, or the file itself. */
 const serversIn = (v: unknown): unknown => (isObj(v) && isObj(v.mcpServers) ? v.mcpServers : v);
 
-/** A path a plugin names, if it stays inside the plugin's folder (where it really is: links are followed). */
-async function inside(root: string, realRoot: string, p: string): Promise<string | null> {
+/** A path a plugin names, by its spelling: inside the plugin's folder, or null (never opened: `\\host\share` would connect). */
+export function pluginPath(root: string, p: string): string | null {
   const full = resolve(root, p.replace(/^\$\{CLAUDE_PLUGIN_ROOT\}[\\/]?/, ''));
+  return pathWithin(full, root) ? full : null;
+}
+
+/** A path a plugin names, if it stays inside the plugin's folder (where it really is: links are followed). */
+async function inside(root: string, realRoot: string, p: string): Promise<{ full: string; real: string } | null> {
+  const full = pluginPath(root, p);
+  if (!full) return null;
   const real = await realpath(full).catch(() => null);
-  return real && (real === realRoot || real.startsWith(realRoot + sep)) ? full : null;
+  return real && (real === realRoot || real.startsWith(realRoot + sep)) ? { full, real } : null;
 }
 
 /** What an enabled plugin runs and brings: hooks, MCP and LSP servers, monitors, commands and agents. */
 async function pluginRows(c: Collector, id: string, installPath: string): Promise<void> {
+  const mcpOnly = c.only === 'claudeMcp';
   const root = resolve(installPath);
   const realRoot = await realpath(root).catch(() => null);
   const src = { agent: 'claude' as const, scope: 'plugin' as const, plugin: id };
@@ -434,9 +470,18 @@ async function pluginRows(c: Collector, id: string, installPath: string): Promis
     else if (part === 'lsp') serverRows(c, isObj(value) && isObj(value.lspServers) ? value.lspServers : value, s, t, 'lsp');
     else for (const line of runConfigCommands(value)) push(c, c.run, commandRow('monitor', 'monitor', line, [], { ...s, line: lineOf(t, line.split(' ')[0]) }));
   };
+  // what was read already, per part: a manifest naming the default file again (`./.mcp.json`) is not read twice
+  const seen = new Set<string>();
+  const fresh = (part: string, real: string) => {
+    const key = `${part}\0${pathKey(real)}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  };
   const fromFile = async (part: Part, rel: string) => {
-    const full = await inside(root, realRoot, rel);
-    if (!full) return;
+    const hit = await inside(root, realRoot, rel);
+    if (!hit || !fresh(part, hit.real)) return;
+    const full = hit.full;
     const r = await openConfig(c, 'claude', full, 'plugin', 'json', id);
     if (r) handle(part, r.value, full, r.t);
     else if (c.files[c.files.length - 1]?.state === 'missing') c.files.pop(); // the default files are optional
@@ -451,10 +496,14 @@ async function pluginRows(c: Collector, id: string, installPath: string): Promis
       handle(part, field, manifestPath, manifest.t);
     }
   };
-  await fromFile('hooks', 'hooks/hooks.json');
-  await fromField('hooks', m?.hooks);
+  // the project list counts MCP servers only
+  if (!mcpOnly) {
+    await fromFile('hooks', 'hooks/hooks.json');
+    await fromField('hooks', m?.hooks);
+  }
   await fromFile('mcp', '.mcp.json');
   await fromField('mcp', m?.mcpServers);
+  if (mcpOnly) return;
   await fromFile('lsp', '.lsp.json');
   await fromField('lsp', m?.lspServers);
   await fromFile('monitors', 'monitors/monitors.json');
@@ -465,8 +514,9 @@ async function pluginRows(c: Collector, id: string, installPath: string): Promis
   ] as const) {
     const dirs = [def, ...(typeof field === 'string' ? [field] : strings(field))];
     for (const d of new Set(dirs)) {
-      const full = await inside(root, realRoot, d);
-      if (full) await componentRows(c, kind, full, src, realRoot);
+      const hit = await inside(root, realRoot, d);
+      // 'commands' and './commands' are one folder
+      if (hit && fresh(kind, hit.real)) await componentRows(c, kind, hit.full, src, realRoot);
     }
   }
 }
@@ -490,7 +540,11 @@ async function installedPlugins(c: Collector): Promise<Array<{ id: string; scope
   return out;
 }
 
-export type ReadOptions = { home: string; projectPath: string | null };
+/**
+ * `only: 'claudeMcp'`: just what the project list uses (plugins and Claude Code's MCP servers; no agents, commands,
+ * plugin hooks/LSP/monitors, other agents). `memo`: share file reads across calls of one list build.
+ */
+export type ReadOptions = { home: string; projectPath: string | null; only?: 'claudeMcp'; memo?: ReadMemo };
 
 /**
  * The Claude Code plugins that apply here and whether each is on, from installed_plugins.json and the settings'
@@ -507,8 +561,8 @@ export async function listClaudePlugins({ home, projectPath }: ReadOptions): Pro
   return (await installedPlugins(c)).map((p) => ({ ...p, enabled: settings.enabledPlugins[p.id] === true }));
 }
 
-export async function readAgentConfig({ home, projectPath }: ReadOptions): Promise<AgentConfig> {
-  const c: Collector = { home, projectPath, files: [], run: [], permissions: [], components: [], truncated: false };
+export async function readAgentConfig({ home, projectPath, only, memo }: ReadOptions): Promise<AgentConfig> {
+  const c: Collector = { home, projectPath, files: [], run: [], permissions: [], components: [], truncated: false, only, memo };
   const p = projectPath;
 
   // --- Claude Code ---
@@ -553,9 +607,11 @@ export async function readAgentConfig({ home, projectPath }: ReadOptions): Promi
       serverRows(c, serversIn(r.value), { agent: 'claude', file: mcpPath, scope: 'project' }, r.t, 'mcp', undefined, state);
     }
   }
-  await componentRows(c, 'agent', join(home, '.claude', 'agents'), { agent: 'claude', scope: 'user' });
-  await componentRows(c, 'command', join(home, '.claude', 'commands'), { agent: 'claude', scope: 'user' });
-  if (p) {
+  if (!only) {
+    await componentRows(c, 'agent', join(home, '.claude', 'agents'), { agent: 'claude', scope: 'user' });
+    await componentRows(c, 'command', join(home, '.claude', 'commands'), { agent: 'claude', scope: 'user' });
+  }
+  if (p && !only) {
     await componentRows(c, 'agent', join(p, '.claude', 'agents'), { agent: 'claude', scope: 'project' });
     await componentRows(c, 'command', join(p, '.claude', 'commands'), { agent: 'claude', scope: 'project' });
   }
@@ -566,6 +622,7 @@ export async function readAgentConfig({ home, projectPath }: ReadOptions): Promi
     if (enabled && pl.installPath && !plugins.slice(0, -1).some((x) => x.installPath === pl.installPath && x.enabled)) await pluginRows(c, pl.id, pl.installPath);
   }
   if (settings.disableAllHooks) for (const row of c.run) if (row.source.agent === 'claude' && row.kind === 'hook') row.state = 'off';
+  if (only) return { projectPath: p, files: c.files, run: c.run, permissions: c.permissions, components: c.components, plugins, truncated: c.truncated };
 
   // --- Codex ---
   const codexPath = join(home, '.codex', 'config.toml');

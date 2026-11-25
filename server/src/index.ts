@@ -1,9 +1,11 @@
+import { join } from 'node:path';
 import { config, ensureDataDirs } from './config.ts';
 import { createApp } from './app.ts';
 import { openContext } from './bootstrap.ts';
 import { DataTooNewError } from './db/index.ts';
 import { importSeed, SEED_PATH } from './db/seed.ts';
 import { registerTask, schedulerFor } from './scheduler.ts';
+import { sweepGitWork } from './sources/gitTree.ts';
 import { startLogFile } from './util/log.ts';
 import { endChildren } from './util/proc.ts';
 import { registerBuiltInTasks, relevelRisk } from './tasks.ts';
@@ -16,6 +18,8 @@ import { getSettings } from './settings.ts';
 const HOST = '127.0.0.1';
 
 ensureDataDirs();
+// git work folders an earlier run left when it ended mid-fetch (not awaited: it never rejects and nothing waits on it)
+void sweepGitWork(join(config.dataDir, 'tmp', 'git'));
 startLogFile(config.dataDir, [config.githubToken]);
 // A background task that fails (a sync, a refresh) is logged, not fatal: Node would otherwise end the server.
 process.on('unhandledRejection', (reason) => console.error('[백그라운드 오류]', reason));
